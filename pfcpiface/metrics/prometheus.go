@@ -19,7 +19,10 @@ type Service struct {
 	ueThroughput *prometheus.CounterVec
 }
 
-const labelNodeID = "node_id"
+const (
+	labelNodeID    = "node_id"
+	labelDirection = "direction"
+)
 
 func NewPrometheusService() (*Service, error) {
 	// Registers a collector, or, if that fails, unregisters the ones before it,
@@ -43,7 +46,7 @@ func NewPrometheusService() (*Service, error) {
 	msgCount := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "pfcp_messages_total",
 		Help: "Counter for incoming and outgoing PFCP messages",
-	}, []string{labelNodeID, "message_type", "direction", "result"})
+	}, []string{labelNodeID, "message_type", labelDirection, "result"})
 
 	if err := register(msgCount); err != nil {
 		return nil, err
@@ -53,7 +56,7 @@ func NewPrometheusService() (*Service, error) {
 		Name:    "pfcp_messages_duration_seconds",
 		Help:    "The latency of the PFCP request",
 		Buckets: []float64{1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1, 1e1},
-	}, []string{labelNodeID, "message_type", "direction"})
+	}, []string{labelNodeID, "message_type", labelDirection})
 
 	if err := register(msgDuration); err != nil {
 		return nil, err
@@ -93,7 +96,7 @@ func NewPrometheusService() (*Service, error) {
 	ueThroughput := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "upf_ue_throughput_bytes",
 		Help: "Total bytes transferred per UE",
-	}, []string{"node_id", "ue_ip", "direction"})
+	}, []string{labelNodeID, "ue_ip", labelDirection})
 
 	if err := prometheus.Register(ueThroughput); err != nil {
 		return nil, err

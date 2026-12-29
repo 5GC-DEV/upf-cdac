@@ -276,9 +276,10 @@ func TestSessionStatsEmitsTheDirectionsThatWereRead(t *testing.T) {
 			want := map[string]int{}
 			for _, w := range tt.want {
 				want[w] = 5
-				if w == ul {
+				switch w {
+				case ul:
 					want[fmt.Sprintf(`direction="uplink",ue_ip="%s"`, statsTestUEIP)]++
-				} else if w == dl {
+				case dl:
 					want[fmt.Sprintf(`direction="downlink",ue_ip="%s"`, statsTestUEIP)]++
 				}
 			}
