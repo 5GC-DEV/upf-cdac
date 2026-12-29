@@ -7,6 +7,9 @@ name: IOSMCN Release Workflow
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   docker-build-push-images:
     runs-on: ubuntu-latest
@@ -18,7 +21,7 @@ jobs:
       GITHUB_USERNAME: ${{ secrets.GHCRUSER }}
       GITHUB_TOKEN: ${{ secrets.GHCRPASS }}
       RELEASE_VERSION: 0.0.3
-      
+
     steps:
       - uses: actions/checkout@v5
 
@@ -33,7 +36,7 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ secrets.GHCRUSER }}
           password: ${{ secrets.GHCRPASS }}
-      
+
       - name: Clean Checksum
         run: go mod tidy
 
@@ -44,6 +47,7 @@ jobs:
         run: |
           CPU=$CPU make docker-build -f Makefile_IOSMCN
           make docker-push -f Makefile_IOSMCN
+
 
       - name: Build and push release Docker image for Ivybridge CPU
         env:

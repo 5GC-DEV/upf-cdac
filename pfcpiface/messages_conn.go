@@ -5,16 +5,22 @@ package pfcpiface
 
 import (
 	"errors"
-	"strings"
+	"fmt"
 
 	"github.com/omec-project/upf-epc/logger"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 )
 
-var errFlowDescAbsent = errors.New("flow description not present")
-var errDatapathDown = errors.New("datapath down")
-var errReqRejected = errors.New("request rejected")
+const msgAssociationSetupResponseFrom = "association Setup Response from"
+
+var (
+	errFlowDescAbsent           = errors.New("flow description not present")
+	errDatapathDown             = errors.New("datapath down")
+	errReqRejected              = errors.New("request rejected")
+	errNodeIDMissing            = errors.New("mandatory NodeID IE missing")
+	errRecoveryTimeStampMissing = errors.New("mandatory Recovery Time Stamp IE missing")
+)
 
 func (pConn *PFCPConn) sendAssociationRequest() {
 	// Build request message
@@ -93,7 +99,7 @@ func (pConn *PFCPConn) handleIncomingResponse(msg message.Message) {
 
 func (pConn *PFCPConn) associationIEs() []*ie.IE {
 	upf := pConn.upf
-	networkInstance := string(ie.NewNetworkInstanceFQDN(strings.Join(upf.dnn, ",")).Payload)
+	networkInstance := string(ie.NewNetworkInstanceFQDN(upf.dnn).Payload)
 	flags := uint8(0x41)
 
 	if len(upf.dnn) != 0 {
@@ -127,6 +133,10 @@ func (pConn *PFCPConn) associationIEs() []*ie.IE {
 	return ies
 }
 
+// psrei is the PSREI (PFCP Session Retained Indication) bit of the PFCP Association Setup Response
+// Flags IE, TS 29.244 clause 8.2.134 (bit 1 of octet 5).
+const psrei = 0x01
+
 func (pConn *PFCPConn) handleAssociationSetupRequest(msg message.Message) (message.Message, error) {
 	addr := pConn.RemoteAddr().String()
 	upf := pConn.upf
@@ -136,23 +146,50 @@ func (pConn *PFCPConn) handleAssociationSetupRequest(msg message.Message) (messa
 		return nil, errUnmarshal(errMsgUnexpectedType)
 	}
 
-	nodeID, err := asreq.NodeID.NodeID()
-	if err != nil {
-		return nil, errUnmarshal(err)
-	}
-
-	ts, err := asreq.RecoveryTimeStamp.RecoveryTimeStamp()
-	if err != nil {
-		return nil, errUnmarshal(err)
-	}
-
 	// Build response message
 	asres := message.NewAssociationSetupResponse(asreq.SequenceNumber,
 		pConn.associationIEs()...)
 
+	if asreq.NodeID == nil {
+		// Reject requests that omit the mandatory Node ID to avoid nil deref on malformed PFCP messages.
+		asres.Cause = ie.NewCause(ie.CauseMandatoryIEMissing)
+		logger.PfcpLog.Warnln("association Setup Request without NodeID from", addr)
+		return asres, errProcess(errNodeIDMissing)
+	}
+
+	nodeID, err := asreq.NodeID.NodeID()
+	if err != nil {
+		asres.Cause = ie.NewCause(ie.CauseMandatoryIEIncorrect)
+		return asres, errUnmarshal(err)
+	}
+
+	if asreq.RecoveryTimeStamp == nil {
+		// Reject requests missing Recovery Time Stamp to avoid nil deref on malformed PFCP messages.
+		asres.Cause = ie.NewCause(ie.CauseMandatoryIEMissing)
+		logger.PfcpLog.Warnln("association Setup Request without Recovery Time Stamp from", addr)
+		return asres, errProcess(errRecoveryTimeStampMissing)
+	}
+
+	ts, err := asreq.RecoveryTimeStamp.RecoveryTimeStamp()
+	if err != nil {
+		asres.Cause = ie.NewCause(ie.CauseMandatoryIEIncorrect)
+		return asres, errUnmarshal(err)
+	}
+
 	if !upf.isConnected() {
 		asres.Cause = ie.NewCause(ie.CauseRequestRejected)
 		return asres, errProcess(errDatapathDown)
+	}
+
+	// TS 29.244 clause 6.2.6.2.2: a request for a node ID that already has an association replaces
+	// it, and the UP function deletes that association's sessions unless the request asks for them
+	// to be retained. This UPF does not delete a connection's sessions when that connection
+	// re-associates; they go only when the connection is torn down. So where they were asked for,
+	// it says so with PSREI, and a CP function that has to assume otherwise can act on sessions it
+	// established before the request. The remote node ID is set only by an association, so
+	// matching it is what says one already exists for this node ID.
+	if asreq.PFCPSessionRetentionInformation != nil && pConn.nodeID.remote == nodeID {
+		asres.PFCPASRspFlags = ie.NewPFCPASRspFlags(psrei)
 	}
 
 	if pConn.ts.remote.IsZero() {
@@ -189,14 +226,24 @@ func (pConn *PFCPConn) handleAssociationSetupResponse(msg message.Message) error
 	}
 
 	if cause != ie.CauseRequestAccepted {
-		logger.PfcpLog.Errorln("association Setup Response from", addr,
+		logger.PfcpLog.Errorln(msgAssociationSetupResponseFrom, addr,
 			"with Cause:", cause)
 		return errReqRejected
+	}
+
+	if asres.NodeID == nil {
+		// Abort association if peer omits Node ID, matching request-side validation.
+		return errUnmarshal(errNodeIDMissing)
 	}
 
 	nodeID, err := asres.NodeID.NodeID()
 	if err != nil {
 		return errUnmarshal(err)
+	}
+
+	if asres.RecoveryTimeStamp == nil {
+		// Abort association if peer omits Recovery Time Stamp to keep state consistent with request handling.
+		return errUnmarshal(errRecoveryTimeStampMissing)
 	}
 
 	ts, err := asres.RecoveryTimeStamp.RecoveryTimeStamp()
@@ -206,12 +253,12 @@ func (pConn *PFCPConn) handleAssociationSetupResponse(msg message.Message) error
 
 	if pConn.ts.remote.IsZero() {
 		pConn.ts.remote = ts
-		logger.PfcpLog.Infoln("association Setup Response from", addr,
+		logger.PfcpLog.Infoln(msgAssociationSetupResponseFrom, addr,
 			"with recovery timestamp:", ts)
 	} else if ts.After(pConn.ts.remote) {
 		old := pConn.ts.remote
 		pConn.ts.remote = ts
-		logger.PfcpLog.Warnln("association Setup Response from", addr,
+		logger.PfcpLog.Warnln(msgAssociationSetupResponseFrom, addr,
 			"with newer recovery timestamp:", ts, "older:", old)
 	}
 
@@ -288,6 +335,19 @@ func (pConn *PFCPConn) handleAssociationReleaseRequest(msg message.Message) (mes
 	return arres, nil
 }
 
+// parsePFDContents wraps pfdContent.PFDContents() to convert the go-pfcp ≤ v0.0.24
+// slice-bounds panic into an ordinary error. PFDContentsFields.UnmarshalBinary checks
+// bounds before reading the length fields, so the check always uses the zero value and
+// fails to catch FDLength/URLLength/etc. values that exceed the remaining payload bytes.
+func parsePFDContents(pfdContent *ie.IE) (fields *ie.PFDContentsFields, retErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			retErr = fmt.Errorf("PFD Contents IE malformed (panic while parsing): %v", r)
+		}
+	}()
+	return pfdContent.PFDContents()
+}
+
 func (pConn *PFCPConn) handlePFDMgmtRequest(msg message.Message) (message.Message, error) {
 	pfdmreq, ok := msg.(*message.PFDManagementRequest)
 	if !ok {
@@ -328,7 +388,7 @@ func (pConn *PFCPConn) handlePFDMgmtRequest(msg message.Message) (message.Messag
 		}
 
 		for _, pfdContent := range pfdCtx {
-			fields, err := pfdContent.PFDContents()
+			fields, err := parsePFDContents(pfdContent)
 			if err != nil {
 				pConn.RemoveAppPFD(id)
 				return errUnmarshalReply(err, appIDPFD)

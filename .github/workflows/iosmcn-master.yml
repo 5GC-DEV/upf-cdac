@@ -12,6 +12,9 @@ on:
     branches:
       - iosmcnmaster
 
+permissions:
+  contents: read
+
 jobs:
   #build:
     #if: github.event_name == 'pull_request'
@@ -68,8 +71,8 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v8.0.0
         with:
-          version: v2.2.2
-          args: --v --config ./.golangci.yml --timeout=10m
+          version: v2.15.0
+          args: -v --config ./.golangci.yml --timeout=10m
 
   hadolint:
     name: hadolint
@@ -105,7 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.repository_owner == 'ios-mcn-core'
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
 
     - name: Set up Python
       uses: actions/setup-python@v6
@@ -141,19 +144,6 @@ jobs:
       - name: Run unit tests for PFCP Agent
         run: make test
 
-  integration-tests-up4:
-    runs-on: ubuntu-latest
-    if: github.repository_owner == 'ios-mcn-core'
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: 'go.mod'
-
-      - name: Run integration tests for PFCP Agent & UP4
-        run: make test-up4-integration-docker || (docker logs pfcpiface; exit 1)
-
   integration-tests-bess:
     runs-on: ubuntu-latest
     if: github.repository_owner == 'ios-mcn-core'
@@ -164,8 +154,8 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
-      - name: Run integration tests for PFCP Agent & UP4
-        run: make test-bess-integration-native
+      - name: Run integration tests for PFCP Agent & BESS
+        run: make test-integration
 
   license-check:
     runs-on: ubuntu-latest
@@ -186,12 +176,12 @@ jobs:
         uses: fossa-contrib/fossa-action@v3
         with:
           fossa-api-key: 0c3bbcdf20e157bbd487dae173751b28
-          
+
   docker-build-push-images:
     runs-on: ubuntu-latest
     if: github.repository_owner == 'ios-mcn-core'
-    needs: [route-control-tests, unit-tests-pfcp, integration-tests-up4, integration-tests-bess]
-    
+    needs: [route-control-tests, unit-tests-pfcp, integration-tests-bess]
+
     env:
       REGISTRY: ghcr.io
       DOCKER_REGISTRY: ghcr.io/

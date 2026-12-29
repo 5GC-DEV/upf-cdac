@@ -6,11 +6,11 @@ package pfcpiface
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 
 	reuse "github.com/libp2p/go-reuseport"
-
 	"github.com/omec-project/upf-epc/logger"
 	"github.com/omec-project/upf-epc/pfcpiface/metrics"
 )
@@ -23,51 +23,60 @@ type PFCPNode struct {
 	net.PacketConn
 	// done is closed to signal shutdown complete
 	done chan struct{}
-	// channel for PFCPConn to signal exit by sending their remote address
-	pConnDone chan string
+	// WaitGroup to track active connections
+	connWg sync.WaitGroup
 	// map of existing connections
 	pConns sync.Map
 	// upf
 	upf *upf
 	// metrics for PFCP messages and sessions
 	metrics metrics.InstrumentPFCP
+	// usage reads the URR usage counters; nil when usage reporting is off.
+	usage *usageMonitor
 }
 
 // NewPFCPNode create a new PFCPNode listening on local address.
-func NewPFCPNode(upf *upf) *PFCPNode {
+func NewPFCPNode(upf *upf) (*PFCPNode, error) {
 	conn, err := reuse.ListenPacket("udp",
 		upf.n4addr+":"+PFCPPort)
 	if err != nil {
-		logger.PfcpLog.Fatalln("listen UDP failed", err)
+		return nil, fmt.Errorf("listening for PFCP on UDP: %w", err)
 	}
 
 	metrics, err := metrics.NewPrometheusService()
 	if err != nil {
-		logger.PfcpLog.Fatalln("prom metrics service init failed", err)
+		conn.Close()
+
+		return nil, fmt.Errorf("initializing the PFCP metrics service: %w", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	return &PFCPNode{
+	node := &PFCPNode{
 		ctx:        ctx,
 		cancel:     cancel,
 		PacketConn: conn,
 		done:       make(chan struct{}),
-		pConnDone:  make(chan string, 100),
 		upf:        upf,
 		metrics:    metrics,
 	}
+
+	node.usage = usageMonitorFor(node)
+
+	return node, nil
 }
 
 func (node *PFCPNode) tryConnectToN4Peers(lAddrStr string) {
 	for _, peer := range node.upf.peers {
-		conn, err := net.Dial("udp", peer+":"+PFCPPort)
+		var d net.Dialer
+		conn, err := d.DialContext(node.ctx, "udp", peer+":"+PFCPPort)
 		if err != nil {
 			logger.PfcpLog.Warnln("failed to establish PFCP connection to peer", peer)
 			continue
 		}
 
 		remoteAddr := conn.RemoteAddr().(*net.UDPAddr)
+		conn.Close()
 		n4DstIP := remoteAddr.IP
 
 		logger.PfcpLog.Infof("Establishing PFCP Conn with CP node. SPGWC/SMF host: %s, CP node: %s", peer, n4DstIP.String())
@@ -111,6 +120,10 @@ func (node *PFCPNode) handleNewPeers() {
 
 // Serve listens for the first packet from a new PFCP peer and creates PFCPConn.
 func (node *PFCPNode) Serve() {
+	if node.usage != nil {
+		go node.usage.run()
+	}
+
 	go node.handleNewPeers()
 
 	shutdown := false
@@ -118,15 +131,25 @@ func (node *PFCPNode) Serve() {
 	for !shutdown {
 		select {
 		case fseid := <-node.upf.reportNotifyChan:
-			// TODO: Logic to distinguish PFCPConn based on SEID
-			node.pConns.Range(func(key, value interface{}) bool {
+			// Offer the notification to every association until one recognises the
+			// F-SEID. This used to stop at the first, whichever the map happened to
+			// yield: if that association did not hold the session the notification was
+			// dropped with a warning and no Session Report was sent, so an idle UE
+			// stayed unreachable. More than one association is ordinary -- an SMF
+			// talking to this element directly while an adapter is also associated is
+			// enough -- and which one answered was a coin toss.
+			reported := false
+
+			node.pConns.Range(func(key, value any) bool {
 				pConn := value.(*PFCPConn)
-				pConn.handleDigestReport(fseid)
-				return false
+				reported = pConn.handleDigestReport(fseid)
+
+				return !reported
 			})
-		case rAddr := <-node.pConnDone:
-			node.pConns.Delete(rAddr)
-			logger.PfcpLog.Infoln("removed connection to", rAddr)
+
+			if !reported {
+				logger.PfcpLog.Warnln("no association holds a session for fseid, downlink data notification dropped:", fseid)
+			}
 		case <-node.ctx.Done():
 			shutdown = true
 
@@ -137,33 +160,16 @@ func (node *PFCPNode) Serve() {
 				logger.PfcpLog.Errorln("error closing PFCPNode conn", err)
 			}
 
-			// Clear out the remaining pconn completions
-		clearLoop:
-			for {
-				select {
-				case rAddr, ok := <-node.pConnDone:
-					{
-						if !ok {
-							// channel is closed, break
-							break clearLoop
-						}
-						node.pConns.Delete(rAddr)
-						logger.PfcpLog.Infoln("removed connection to", rAddr)
-					}
-				default:
-					// nothing to read from channel
-					break clearLoop
-				}
-			}
+			// Signal all connections to shutdown
+			node.pConns.Range(func(key, value any) bool {
+				pConn := value.(*PFCPConn)
+				pConn.Shutdown()
+				return true
+			})
 
-			if len(node.pConnDone) > 0 {
-				for rAddr := range node.pConnDone {
-					node.pConns.Delete(rAddr)
-					logger.PfcpLog.Infoln("removed connection to", rAddr)
-				}
-			}
-
-			close(node.pConnDone)
+			// Wait for all connections to complete
+			logger.PfcpLog.Infoln("waiting for PFCPConn completions")
+			node.connWg.Wait()
 			logger.PfcpLog.Infoln("done waiting for PFCPConn completions")
 
 			node.upf.Exit()
@@ -178,7 +184,7 @@ func (node *PFCPNode) Stop() {
 
 	if err := node.metrics.Stop(); err != nil {
 		// TODO: propagate error upwards
-		logger.PfcpLog.Errorln(err)
+		logger.PfcpLog.Errorf("failed to stop metrics: %v", err)
 	}
 }
 

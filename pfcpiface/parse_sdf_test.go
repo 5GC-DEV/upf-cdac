@@ -4,11 +4,17 @@
 package pfcpiface
 
 import (
-	"github.com/omec-project/upf-epc/logger"
-	"github.com/stretchr/testify/require"
-
 	"net"
+	"reflect"
 	"testing"
+
+	"github.com/omec-project/upf-epc/logger"
+)
+
+const (
+	ipRouteCIDR   = "10.0.0.1/32"
+	ipGateway     = "60.60.0.1"
+	ipPeerAddress = "60.60.0.102"
 )
 
 func mustParseCIDRNet(s string) *net.IPNet {
@@ -35,34 +41,50 @@ func Test_endpoint_parseNet(t *testing.T) {
 		want    endpoint
 		wantErr bool
 	}{
-		{name: "single IP",
+		{
+			name:    "single IP",
 			args:    "10.0.0.1",
-			want:    endpoint{IPNet: mustParseCIDRNet("10.0.0.1/32")},
-			wantErr: false},
-		{name: "single IP with /32 net",
-			args:    "10.0.0.1/32",
-			want:    endpoint{IPNet: mustParseCIDRNet("10.0.0.1/32")},
-			wantErr: false},
-		{name: "single IP with net",
+			want:    endpoint{IPNet: mustParseCIDRNet(ipRouteCIDR)},
+			wantErr: false,
+		},
+		{
+			name:    "single IP with /32 net",
+			args:    ipRouteCIDR,
+			want:    endpoint{IPNet: mustParseCIDRNet(ipRouteCIDR)},
+			wantErr: false,
+		},
+		{
+			name:    "single IP with net",
 			args:    "10.0.0.1/24",
 			want:    endpoint{IPNet: mustParseCIDRNet("10.0.0.1/24")},
-			wantErr: false},
-		{name: "single IPv6",
+			wantErr: false,
+		},
+		{
+			name:    "single IPv6",
 			args:    "2001:db8:a0b:12f0::1/32",
 			want:    endpoint{IPNet: mustParseCIDRNet("2001:db8:a0b:12f0::1/32")},
-			wantErr: false},
-		{name: "invalid empty arg",
+			wantErr: false,
+		},
+		{
+			name:    "invalid empty arg",
 			args:    "",
-			wantErr: true},
-		{name: "malformed IP missing octet",
+			wantErr: true,
+		},
+		{
+			name:    "malformed IP missing octet",
 			args:    "10.0.1/24",
-			wantErr: true},
-		{name: "malformed IP",
+			wantErr: true,
+		},
+		{
+			name:    "malformed IP",
 			args:    "100",
-			wantErr: true},
-		{name: "malformed IP double slash",
+			wantErr: true,
+		},
+		{
+			name:    "malformed IP double slash",
 			args:    "10.0.0.1/32/24",
-			wantErr: true},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(
@@ -71,7 +93,9 @@ func Test_endpoint_parseNet(t *testing.T) {
 				if err := got.parseNet(tt.args); (err != nil) != tt.wantErr {
 					t.Errorf("parseNet() error = %v, wantErr %v", err, tt.wantErr)
 				}
-				require.Equal(t, got, tt.want)
+				if !reflect.DeepEqual(got, tt.want) {
+					t.Fatalf("expected %+v, got %+v", tt.want, got)
+				}
 			},
 		)
 	}
@@ -84,39 +108,59 @@ func Test_endpoint_parsePort(t *testing.T) {
 		want    endpoint
 		wantErr bool
 	}{
-		{name: "single port",
+		{
+			name:    "single port",
 			args:    "8080",
 			want:    endpoint{ports: newExactMatchPortRange(8080)},
-			wantErr: false},
-		{name: "single port range",
+			wantErr: false,
+		},
+		{
+			name:    "single port range",
 			args:    "8080-8080",
 			want:    endpoint{ports: newExactMatchPortRange(8080)},
-			wantErr: false},
-		{name: "normal port range",
+			wantErr: false,
+		},
+		{
+			name:    "normal port range",
 			args:    "8080-8084",
 			want:    endpoint{ports: newRangeMatchPortRange(8080, 8084)},
-			wantErr: false},
-		{name: "invalid empty port range",
+			wantErr: false,
+		},
+		{
+			name:    "invalid empty port range",
 			args:    "",
-			wantErr: true},
-		{name: "invalid inverted port range",
+			wantErr: true,
+		},
+		{
+			name:    "invalid inverted port range",
 			args:    "100-90",
-			wantErr: true},
-		{name: "malformed double dash port range",
+			wantErr: true,
+		},
+		{
+			name:    "malformed double dash port range",
 			args:    "100-200-300",
-			wantErr: true},
-		{name: "missing high port range",
+			wantErr: true,
+		},
+		{
+			name:    "missing high port range",
 			args:    "100-",
-			wantErr: true},
-		{name: "missing low port range",
+			wantErr: true,
+		},
+		{
+			name:    "missing low port range",
 			args:    "-100",
-			wantErr: true},
-		{name: "wrong separator",
+			wantErr: true,
+		},
+		{
+			name:    "wrong separator",
 			args:    "200,300",
-			wantErr: true},
-		{name: "malformed non-decimal number format",
+			wantErr: true,
+		},
+		{
+			name:    "malformed non-decimal number format",
 			args:    "0x0000-0xffff",
-			wantErr: true},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(
@@ -125,7 +169,9 @@ func Test_endpoint_parsePort(t *testing.T) {
 				if err := got.parsePort(tt.args); (err != nil) != tt.wantErr {
 					t.Errorf("parsePort() error = %v, wantErr %v", err, tt.wantErr)
 				}
-				require.Equal(t, got, tt.want)
+				if !reflect.DeepEqual(got, tt.want) {
+					t.Fatalf("expected %+v, got %+v", tt.want, got)
+				}
 			},
 		)
 	}
@@ -158,7 +204,9 @@ func Test_ipFilterRule_String(t *testing.T) {
 					src:       tt.fields.src,
 					dst:       tt.fields.dst,
 				}
-				require.Equal(t, ipf.String(), tt.want)
+				if ipf.String() != tt.want {
+					t.Fatalf("expected %q, got %q", tt.want, ipf.String())
+				}
 			},
 		)
 	}
@@ -182,7 +230,7 @@ func Test_parseAction(t *testing.T) {
 		args    string
 		wantErr bool
 	}{
-		{name: "permit action", args: "permit", wantErr: false},
+		{name: "permit action", args: filterActionPermit, wantErr: false},
 		{name: "deny action", args: "deny", wantErr: false},
 		{name: "empty action", args: "", wantErr: true},
 		{name: "invalid action", args: "allow", wantErr: true},
@@ -206,7 +254,7 @@ func Test_parseDirection(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "in direction", args: "in", wantErr: false},
-		{name: "out direction", args: "out", wantErr: false},
+		{name: "out direction", args: filterDirectionOut, wantErr: false},
 		{name: "empty direction", args: "", wantErr: true},
 		{name: "invalid direction", args: "both", wantErr: true},
 	}
@@ -240,19 +288,23 @@ func Test_parseFlowDesc(t *testing.T) {
 		want    *ipFilterRule
 		wantErr bool
 	}{
-		{name: "empty",
+		{
+			name: "empty",
 			args: args{
 				flowDesc: "",
-				ueIP:     ""},
-			wantErr: true},
-		{name: "catch-all",
+				ueIP:     "",
+			},
+			wantErr: true,
+		},
+		{
+			name: "catch-all",
 			args: args{
 				flowDesc: "permit out ip from any to assigned",
 				ueIP:     ueIpString,
 			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     reservedProto,
 				src: endpoint{
 					IPNet: newIpv4WildcardNet(),
@@ -262,15 +314,17 @@ func Test_parseFlowDesc(t *testing.T) {
 					IPNet: newIpv4AddrAsNet(ueIpString),
 					ports: newWildcardPortRange(),
 				},
-			}, wantErr: false},
-		{name: "from IPv4 host TCP to don't care",
+			}, wantErr: false,
+		},
+		{
+			name: "from IPv4 host TCP to don't care",
 			args: args{
 				flowDesc: "permit out tcp from 60.60.0.102/32 to assigned",
 				ueIP:     ueIpString,
 			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     tcpProto,
 				src: endpoint{
 					IPNet: mustParseCIDRNet("60.60.0.102/32"),
@@ -280,140 +334,157 @@ func Test_parseFlowDesc(t *testing.T) {
 					IPNet: newIpv4AddrAsNet(ueIpString),
 					ports: newWildcardPortRange(),
 				},
-			}, wantErr: false},
-		{name: "from don't care UDP to IPv4 host",
+			}, wantErr: false,
+		},
+		{
+			name: "from don't care UDP to IPv4 host",
 			args: args{
 				flowDesc: "permit out udp from any to 60.60.0.102",
 				ueIP:     ueIpString,
 			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     udpProto,
 				src: endpoint{
 					IPNet: newIpv4WildcardNet(),
 					ports: newWildcardPortRange(),
 				},
 				dst: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.102"),
+					IPNet: newIpv4AddrAsNet(ipPeerAddress),
 					ports: newWildcardPortRange(),
 				},
-			}, wantErr: false},
-		{name: "from IPv4 net to IPv4 host",
+			}, wantErr: false,
+		},
+		{
+			name: "from IPv4 net to IPv4 host",
 			args: args{
 				flowDesc: "permit out ip from 60.60.0.1/26 to 60.60.0.102",
 				ueIP:     ueIpString,
 			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     reservedProto,
 				src: endpoint{
 					IPNet: mustParseCIDRNet("60.60.0.1/26"),
 					ports: newWildcardPortRange(),
 				},
 				dst: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.102"),
+					IPNet: newIpv4AddrAsNet(ipPeerAddress),
 					ports: newWildcardPortRange(),
 				},
-			}, wantErr: false},
-		{name: "from single port",
+			}, wantErr: false,
+		},
+		{
+			name: "from single port",
 			args: args{
 				flowDesc: "permit out ip from 60.60.0.1 8888 to 60.60.0.102/26",
 				ueIP:     ueIpString,
 			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     reservedProto,
 				src: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.1"),
+					IPNet: newIpv4AddrAsNet(ipGateway),
 					ports: newExactMatchPortRange(8888),
 				},
 				dst: endpoint{
 					IPNet: mustParseCIDRNet("60.60.0.102/26"),
 					ports: newWildcardPortRange(),
 				},
-			}, wantErr: false},
-		{name: "from single port range",
+			}, wantErr: false,
+		},
+		{
+			name: "from single port range",
 			args: args{
 				flowDesc: "permit out ip from 60.60.0.1 8888-8888 to 60.60.0.102/26",
 				ueIP:     ueIpString,
 			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     reservedProto,
 				src: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.1"),
+					IPNet: newIpv4AddrAsNet(ipGateway),
 					ports: newExactMatchPortRange(8888),
 				},
 				dst: endpoint{
 					IPNet: mustParseCIDRNet("60.60.0.102/26"),
 					ports: newWildcardPortRange(),
 				},
-			}, wantErr: false},
-		{name: "to single port",
+			}, wantErr: false,
+		},
+		{
+			name: "to single port",
 			args: args{
 				flowDesc: "permit out ip from 60.60.0.1 to 60.60.0.102 9999",
 				ueIP:     ueIpString,
 			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     reservedProto,
 				src: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.1"),
+					IPNet: newIpv4AddrAsNet(ipGateway),
 					ports: newWildcardPortRange(),
 				},
 				dst: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.102"),
+					IPNet: newIpv4AddrAsNet(ipPeerAddress),
 					ports: newExactMatchPortRange(9999),
 				},
-			}, wantErr: false},
-		{name: "from single port to single port",
+			}, wantErr: false,
+		},
+		{
+			name: "from single port to single port",
 			args: args{
 				flowDesc: "permit out ip from 60.60.0.1 8888 to 60.60.0.102 9999",
 				ueIP:     ueIpString,
 			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     reservedProto,
 				src: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.1"),
+					IPNet: newIpv4AddrAsNet(ipGateway),
 					ports: newExactMatchPortRange(8888),
 				},
 				dst: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.102"),
+					IPNet: newIpv4AddrAsNet(ipPeerAddress),
 					ports: newExactMatchPortRange(9999),
 				},
-			}, wantErr: false},
-		{name: "from single port range to single port range",
+			}, wantErr: false,
+		},
+		{
+			name: "from single port range to single port range",
 			args: args{
 				flowDesc: "permit out ip from 60.60.0.1 8888-8888 to 60.60.0.102 9999-9999",
 				ueIP:     ueIpString,
 			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     reservedProto,
 				src: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.1"),
+					IPNet: newIpv4AddrAsNet(ipGateway),
 					ports: newExactMatchPortRange(8888),
 				},
 				dst: endpoint{
-					IPNet: newIpv4AddrAsNet("60.60.0.102"),
+					IPNet: newIpv4AddrAsNet(ipPeerAddress),
 					ports: newExactMatchPortRange(9999),
 				},
-			}, wantErr: false},
-		{name: "to unknown assigned UE IP (uplink)",
+			}, wantErr: false,
+		},
+		{
+			name: "to unknown assigned UE IP (uplink)",
 			args: args{
 				flowDesc: "permit out udp from 60.60.0.1/32 to assigned",
-				ueIP:     "0.0.0.0"},
+				ueIP:     "0.0.0.0",
+			},
 			want: &ipFilterRule{
-				action:    "permit",
-				direction: "out",
+				action:    filterActionPermit,
+				direction: filterDirectionOut,
 				proto:     udpProto,
 				src: endpoint{
 					IPNet: mustParseCIDRNet("60.60.0.1/32"),
@@ -423,7 +494,8 @@ func Test_parseFlowDesc(t *testing.T) {
 					IPNet: newIpv4WildcardNet(),
 					ports: newWildcardPortRange(),
 				},
-			}, wantErr: false},
+			}, wantErr: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(
@@ -433,7 +505,9 @@ func Test_parseFlowDesc(t *testing.T) {
 					t.Errorf("parseFlowDesc() error = %v, wantErr %v", err, tt.wantErr)
 					return
 				}
-				require.Equal(t, tt.want, got)
+				if !reflect.DeepEqual(got, tt.want) {
+					t.Fatalf("expected %+v, got %+v", tt.want, got)
+				}
 			},
 		)
 	}
@@ -460,7 +534,9 @@ func Test_parseL4Proto(t *testing.T) {
 					t.Errorf("parseL4Proto() error = %v, wantErr %v", err, tt.wantErr)
 					return
 				}
-				require.Equal(t, got, tt.want)
+				if got != tt.want {
+					t.Fatalf("expected %v, got %v", tt.want, got)
+				}
 			},
 		)
 	}

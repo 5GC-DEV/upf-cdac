@@ -4,11 +4,14 @@
 package fake_bess
 
 import (
+	"context"
 	"net"
 
 	"github.com/omec-project/upf-epc/pfcpiface/bess_pb"
 	"google.golang.org/grpc"
 )
+
+const msgUnexpectedMessageType = "unexpected message type"
 
 type FakeBESS struct {
 	grpcServer *grpc.Server
@@ -25,7 +28,8 @@ func NewFakeBESS() *FakeBESS {
 
 // Run starts and runs the BESS gRPC server on the given address. Blocking until Stop is called.
 func (b *FakeBESS) Run(address string) error {
-	listener, err := net.Listen("tcp", address)
+	var lc net.ListenConfig
+	listener, err := lc.Listen(context.Background(), "tcp", address)
 	if err != nil {
 		return err
 	}
@@ -47,13 +51,26 @@ func (b *FakeBESS) Stop() {
 	b.grpcServer.Stop()
 }
 
+// RefuseNextPdrAdd has the datapath decline the next add of the PDR with the given ID,
+// as a module whose table is full does: the RPC succeeds and its response carries the
+// error. Later adds of the PDR are taken as usual.
+func (b *FakeBESS) RefuseNextPdrAdd(pdrID uint32) {
+	b.service.refuseNextPdrAdd(pdrID)
+}
+
+// PdrAddHistory returns every PDR add the datapath took, in order, including those of
+// rules removed since -- which is what tells a test a rule was programmed at all.
+func (b *FakeBESS) PdrAddHistory() []FakePdr {
+	return b.service.pdrAddHistory()
+}
+
 func (b *FakeBESS) GetPdrTableEntries() (entries map[uint32][]FakePdr) {
 	entries = make(map[uint32][]FakePdr)
-	msgs := b.service.GetOrAddModule(pdrLookupModuleName).GetState()
+	msgs := b.service.GetModuleState(pdrLookupModuleName)
 	for _, m := range msgs {
 		e, ok := m.(*bess_pb.WildcardMatchCommandAddArg)
 		if !ok {
-			panic("unexpected message type")
+			panic(msgUnexpectedMessageType)
 		}
 		pdr := UnmarshalPdr(e)
 		entries[pdr.PdrID] = append(entries[pdr.PdrID], pdr)
@@ -64,11 +81,11 @@ func (b *FakeBESS) GetPdrTableEntries() (entries map[uint32][]FakePdr) {
 
 func (b *FakeBESS) GetFarTableEntries() (entries map[uint32]FakeFar) {
 	entries = make(map[uint32]FakeFar)
-	msgs := b.service.GetOrAddModule(farLookupModuleName).GetState()
+	msgs := b.service.GetModuleState(farLookupModuleName)
 	for _, m := range msgs {
 		e, ok := m.(*bess_pb.ExactMatchCommandAddArg)
 		if !ok {
-			panic("unexpected message type")
+			panic(msgUnexpectedMessageType)
 		}
 		far := UnmarshalFar(e)
 		entries[far.FarID] = far
@@ -78,11 +95,11 @@ func (b *FakeBESS) GetFarTableEntries() (entries map[uint32]FakeFar) {
 
 // Session QERs are missing a QerID and are therefore returned as a slice, not map.
 func (b *FakeBESS) GetSessionQerTableEntries() (entries []FakeQer) {
-	msgs := b.service.GetOrAddModule(sessionQerModuleName).GetState()
+	msgs := b.service.GetModuleState(sessionQerModuleName)
 	for _, m := range msgs {
 		e, ok := m.(*bess_pb.QosCommandAddArg)
 		if !ok {
-			panic("unexpected message type")
+			panic(msgUnexpectedMessageType)
 		}
 		entries = append(entries, UnmarshalSessionQer(e))
 	}
@@ -90,11 +107,11 @@ func (b *FakeBESS) GetSessionQerTableEntries() (entries []FakeQer) {
 }
 
 func (b *FakeBESS) GetAppQerTableEntries() (entries []FakeQer) {
-	msgs := b.service.GetOrAddModule(appQerModuleName).GetState()
+	msgs := b.service.GetModuleState(appQerModuleName)
 	for _, m := range msgs {
 		e, ok := m.(*bess_pb.QosCommandAddArg)
 		if !ok {
-			panic("unexpected message type")
+			panic(msgUnexpectedMessageType)
 		}
 		entries = append(entries, UnmarshalAppQer(e))
 	}

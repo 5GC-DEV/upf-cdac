@@ -1,6 +1,7 @@
 <!--
-SPDX-License-Identifier: Apache-2.0
+Copyright (C) 2026 Intel Corporation
 Copyright 2022-present Open Networking Foundation
+SPDX-License-Identifier: Apache-2.0
 -->
 
 # Configuration Guide
@@ -23,10 +24,9 @@ These are configurations commonly shared between P4-UPF and BESS-UPF.
 | `max_req_retries` | 5 | No | Max retries for sending PFCP message towards SMF/SPGW-C |
 | `resp_timeout` | 2s | No | Period to wait for a response from SMF/SPGW-C |
 | `enable_end_marker` | false | No | |
-| `enable_p4rt` | false | Yes for P4-UPF only | |
 | `enable_gtpu_path_monitoring` | false | No | |
 | `cpiface.enable_ue_ip_alloc` | false | No | Whether to enable UPF-based UE IP allocation |
-| `cpiface.ue_ip_pool` | - | Yes for P4-UPF or when `enable_ue_ip_alloc` is set | IP pool from which we allocate UE IP address |
+| `cpiface.ue_ip_pools` | - | Yes when `enable_ue_ip_alloc` is set | List of `{"dnn": ..., "pool": ...}` entries, one IP pool per DNN (e.g. `internet`, `ims`) from which we allocate UE IP addresses. The pool is chosen by the Network Instance IE of the PDI (case-insensitive; a trailing dot and an APN/DNN Operator Identifier suffix such as `.mnc001.mcc001.gprs` or, for an SNPN, `.nid<NID>.mnc001.mcc001.gprs` are ignored). A PDI without a Network Instance uses the pool when only one is configured. Pools must be IPv4 CIDRs of at least a /30, must not overlap, and a DNN may appear once. A session whose Network Instance matches no entry is rejected, as is one whose PDRs would take IPv4 addresses from two pools; an exhausted pool is answered with cause 79 "All dynamic addresses are occupied". The former single `cpiface.ue_ip_pool` string is deprecated: when set alone it is used as the pool of `cpiface.dnn` (or `internet` if unset) and, as before, of every other Network Instance too, and a warning is logged; combining it with `ue_ip_pools` is an error |
 | `cpiface.dnn` | - | No | Data Network Name to use during PFCP Association |
 
 ### BESS-UPF specific configurations
@@ -35,17 +35,8 @@ These are configurations commonly shared between P4-UPF and BESS-UPF.
 | ------ | ------------- | --------- | -------- |
 | `measure_upf` | false | No | Enable per port metrics |
 | `measure_flow` | false | No | Enable per flow metrics |
+| `enable_usage_reporting` | false | No | Measure and report the usage of the URRs the control plane provisions. Needs `measure_flow`. When off, URRs are ignored. When on, a session message with a URR that asks for what the UPF does not do (a reporting trigger other than periodic, volume threshold and time threshold, a quota, event measurement, or any other URR setting than the measurement method, reporting triggers, measurement period and the volume and time thresholds) is refused with "Rule creation/modification Failure", naming the URR; one that queries usage reports is refused with "Service not supported" |
+| `urr_poll_interval` | 5s | No | How often URR usage is read from the datapath, at least 1s |
 | `access.ifname` | - | Yes | Access-facing network interface name |
 | `core.ifname` | - | Yes | Core-facing network interface name |
 | `enable_notify_bess` | false | No | Whether to enable Notify feature for DDNs |
-
-### P4-UPF specific configurations
-
-| Config | Default value | Mandatory | Comments |
-| ------ | ------------- | --------- | -------- |
-| `p4rtciface.slice_id` | 0 | No | Identify P4-UPF slice this PFCP agent instance belongs to |
-| `p4rtciface.access_ip` | - | Yes | N3/S1u address for 5G/4G |
-| `p4rtciface.p4rtc_server` | - | Yes | IP address of the P4Runtime server exposed by UP4 |
-| `p4rtciface.p4rtc_port` | - | Yes | TCP port of the P4Runtime server exposed by UP4 |
-| `p4rtciface.default_tc` | 3 | No | Default Traffic Class (default value is ELASTIC - TC=3) |
-| `p4rtciface.clear_state_on_restart` | false | No | Whether to wipe out PFCP state from UP4 datapath on UP4 restart. |

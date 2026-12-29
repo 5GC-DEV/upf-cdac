@@ -12,18 +12,17 @@ Copyright 2019 Intel Corporation
     * [AF_PACKET mode](#configuration-af_packet-mode)
     * [AF_XDP mode](#configuration-af_xdp-mode)
     * [DPDK mode](#configuration-dpdk-mode)
-    * [CNDP mode](#configuration-cndp-mode)
   * [Installation](#installation)
   * [General Execution Commands](#general-execution-commands)
   * [Testing (Microbenchmarks)](#testing-microbenchmarks)
   * [Troubleshooting](#troubleshooting)
-  * [Network Token Functions](#network-token-functions)
 
 ## Prerequisites
 
 You need the following dependencies.
 
-* Docker CE >= 19.03
+* Docker CE >= 20.10 with BuildKit (the Makefile enables it by default via
+  `DOCKER_BUILDKIT=1`)
   - [Here](https://docs.docker.com/engine/install/ubuntu/) are the installation
     instructions on Ubuntu, or find the installation instructions for the Linux
     flavor you are using
@@ -59,13 +58,12 @@ required:
 
     ```patch
     diff --git a/conf/upf.jsonc b/conf/upf.jsonc
-    index f8f4e4e..c82748a 100644
+    index fb34142..3bb68ec 100644
     --- a/conf/upf.jsonc
     +++ b/conf/upf.jsonc
-    @@ -9,7 +9,7 @@
+    @@ -7,6 +7,6 @@
          // "dpdk" to enable DPDK mode,
-         // "cndp" to enable CNDP mode,
-         // "" when running with UP4"
+         // "sim" to generate synthetic traffic from BESS's Source module,
     -    "mode": "dpdk",
     +    "mode": "sim",
 
@@ -103,29 +101,26 @@ To configure/install the UPF in AF_PACKET mode, the following changes are requir
 
     ```patch
     diff --git a/conf/upf.jsonc b/conf/upf.jsonc
-    index f332689..6787173 100644
+    index fb34142..b9d65a4 100644
     --- a/conf/upf.jsonc
     +++ b/conf/upf.jsonc
-    @@ -9,7 +9,7 @@
+    @@ -7,6 +7,6 @@
          // "dpdk" to enable DPDK mode,
          // "sim" to generate synthetic traffic from BESS's Source module,
-         // "" when running with UP4
     -    "mode": "dpdk",
     +    "mode": "af_packet",
 
          "table_sizes": {
              // Example sizes based on sim mode and 50K sessions. Customize as per your control plane
-    @@ -74,7 +74,7 @@
+    @@ -74,6 +74,6 @@
          // N3 interface
          "access": {
-             // "cndp_jsonc_file": "conf/cndp_upf_1worker.jsonc",
     -        "ifname": "ens803f2"
     +        "ifname": "ens801f0"
          },
 
          // N6 or N9 interface (depending on the UPF's deployment [PSA-UPF or I-UPF])
-    @@ -82,7 +82,7 @@
-             // "cndp_jsonc_file": "conf/cndp_upf_1worker.jsonc",
+    @@ -81,6 +81,6 @@
              // Uncomment line below to enable UE IP natting. It could be a single IP or multiple IPs
              // "ip_masquerade": "18.0.0.1 or 18.0.0.2 or 18.0.0.3",
     -        "ifname": "ens803f3"
@@ -142,13 +137,11 @@ To configure/install the UPF in AF_PACKET mode, the following changes are requir
     index e3ad773..7f1d71a 100755
     --- a/scripts/docker_setup.sh
     +++ b/scripts/docker_setup.sh
-    @@ -15,36 +15,36 @@ metrics_port=8080
+    @@ -15,34 +15,34 @@ metrics_port=8080
      # "af_packet" uses AF_PACKET sockets via DPDK's vdev for pkt I/O.
      # "sim" uses Source() modules to simulate traffic generation
-     # "cndp" uses kernel AF-XDP. It supports ZC and XDP offload if driver and NIC supports it. It's tested on Intel 800 series n/w adapter.
     -mode="dpdk"
     +#mode="dpdk"
-     #mode="cndp"
      #mode="af_xdp"
     -#mode="af_packet"
     +mode="af_packet"
@@ -196,29 +189,26 @@ To configure/install the UPF in AF_XDP mode, the following changes are required:
 
     ```patch
     diff --git a/conf/upf.jsonc b/conf/upf.jsonc
-    index f332689..65d3932 100644
+    index fb34142..e4b6e78 100644
     --- a/conf/upf.jsonc
     +++ b/conf/upf.jsonc
-    @@ -9,7 +9,7 @@
+    @@ -7,6 +7,6 @@
          // "dpdk" to enable DPDK mode,
          // "sim" to generate synthetic traffic from BESS's Source module,
-         // "" when running with UP4
     -    "mode": "dpdk",
     +    "mode": "af_xdp",
 
          "table_sizes": {
              // Example sizes based on sim mode and 50K sessions. Customize as per your control plane
-    @@ -74,7 +74,7 @@
+    @@ -74,6 +74,6 @@
          // N3 interface
          "access": {
-             // "cndp_jsonc_file": "conf/cndp_upf_1worker.jsonc",
     -        "ifname": "ens803f2"
     +        "ifname": "enp134s0"
          },
 
          // N6 or N9 interface (depending on the UPF's deployment [PSA-UPF or I-UPF])
-    @@ -82,7 +82,7 @@
-             // "cndp_jsonc_file": "conf/cndp_upf_1worker.jsonc",
+    @@ -81,6 +81,6 @@
              // Uncomment line below to enable UE IP natting. It could be a single IP or multiple IPs
              // "ip_masquerade": "18.0.0.1 or 18.0.0.2 or 18.0.0.3",
     -        "ifname": "ens803f3"
@@ -235,13 +225,11 @@ To configure/install the UPF in AF_XDP mode, the following changes are required:
     index e6bb65c..f589991 100755
     --- a/scripts/docker_setup.sh
     +++ b/scripts/docker_setup.sh
-    @@ -15,16 +15,16 @@ metrics_port=8080
+    @@ -15,14 +15,14 @@ metrics_port=8080
      # "af_packet" uses AF_PACKET sockets via DPDK's vdev for pkt I/O.
      # "sim" uses Source() modules to simulate traffic generation
-     # "cndp" uses kernel AF-XDP. It supports ZC and XDP offload if driver and NIC supports it. It's tested on Intel 800 series n/w adapter.
     -mode="dpdk"
     +#mode="dpdk"
-     #mode="cndp"
     -#mode="af_xdp"
     +mode="af_xdp"
      #mode="af_packet"
@@ -337,12 +325,6 @@ To configure/install the UPF in DPDK mode, the following changes are required:
            $PRIVS \
    ```
 
-## Configuration: CNDP mode
-
-To configure/install the UPF in CNDP mode, please refer [CNDP_README.md](./CNDP_README.md)
-
-
-
 ## Installation
 
 1. Start installation from UPF's root directory
@@ -361,7 +343,7 @@ To configure/install the UPF in CNDP mode, please refer [CNDP_README.md](./CNDP_
     (works only for BESS)
 
     ```bash
-    docker exec bess-pfcpiface pfcpiface -config conf/upf.jsonc -simulate create
+    docker exec bess-pfcp pfcpiface -config conf/upf.jsonc -simulate create
     ```
 
     OR
@@ -390,7 +372,7 @@ To display the ASCII pipeline, do:
 docker exec bess ./bessctl show pipeline > pipeline.txt
 ```
 
-To observe the pipeline in GUI visit [http://[hostip]:8000](http://[hostip]:8000)
+To observe the pipeline in GUI visit `http://[hostip]:8000`
 
 To drop into BESS shell
 
@@ -426,32 +408,61 @@ are provided in the [Configuration: Simulation mode](#configuration-simulation-m
 
 ### [Pktgen](../conf/pktgen.bess)
 
-Pktgen allows us to test the upf pipeline with external datapath interfaces.
-This can be done either using a single machine or two machines.
+Pktgen lets us test the UPF pipeline with an external datapath, driving traffic
+from a separate machine (or an extra VF on the same machine) into the UPF under
+test.
 
 > Make sure the mode is not set to sim in scripts/docker_setup.sh and upf.jsonc
 
 ![ubench-pktgen](images/ubench-pktgen.svg)
 
-1. On the same machine using an extra VF or from a different machine run pktgen instance
+1. Customize [conf/pktgen.jsonc](../conf/pktgen.jsonc): set the `access`/`core`
+   interface names, the number of `workers`, and the `dl_rate`/`ul_rate` packet
+   rates in pps (`0` disables generation in that direction). Then set the
+   destination MAC/IP addresses of the UPF ports marked `TODO` in
+   [conf/pktgen.bess](../conf/pktgen.bess).
+
+2. Customize [scripts/pktgen_setup.sh](../scripts/pktgen_setup.sh) to match your
+   deployment: interface names, IP/MAC addresses, routes, and the VFIO
+   `--device` entries.
+
+3. Start pktgen. The script builds the image, sets up the datapath, and runs
+   [conf/pktgen.bess](../conf/pktgen.bess):
 
     ```bash
-    docker run --name pktgen -td --restart unless-stopped \
-            --cpuset-cpus=2-5 --ulimit memlock=-1 --cap-add IPC_LOCK \
-            -v /dev/hugepages:/dev/hugepages -v "$PWD/conf":/opt/bess/bessctl/conf \
-            --device=/dev/vfio/vfio --device=/dev/vfio/176 \
-            upf-epc-bess:"$(<VERSION)" -grpc-url=0.0.0.0:10514
+    ./scripts/pktgen_setup.sh
     ```
 
-2. Customize [conf/pktgen.bess](../conf/pktgen.bess) to match [conf/upf](../conf/upf.jsonc)
-   used in the [Configuration: Simulation mode](#configuration-simulation-mode)
-   section.
+   The generator namespaces its containers (`pktgen-pause`, `pktgen-bess`,
+   `pktgen-web`, `pktgen-routectl`), its network namespace (`pktgen`), and its
+   published host ports (BESS gRPC on `10515`, web GUI on `8001`, metrics on
+   `8081`) so it can coexist with a UPF deployment
+   ([scripts/docker_setup.sh](../scripts/docker_setup.sh)) on the same host
+   without tearing down the UPF under test. Observe the pipeline in the GUI at
+   `http://[hostip]:8001`.
 
-3. Start pktgen
+#### Single-machine (extra-VF loopback) alternative
 
-    ```bash
-    docker exec -it pktgen ./bessctl run pktgen
-    ```
+To generate traffic on a single machine without a second host, use
+[conf/pktgen_sim.bess](../conf/pktgen_sim.bess) instead. This is not a
+device-free setup: the pipeline still binds a `PMDPort`, so it requires an extra
+NIC virtual function (VF) looped back to the UPF under test (bound to VFIO and
+passed with `--device`, as in the command below). Customize the pipeline to
+match [conf/upf.jsonc](../conf/upf.jsonc) from the
+[Configuration: Simulation mode](#configuration-simulation-mode) section, then
+run a pktgen instance and load the pipeline:
+
+![ubench-pktgen-sim](images/ubench-pktgen-sim.svg)
+
+```bash
+docker run --name pktgen_sim -td --restart unless-stopped \
+        --cpuset-cpus=2-5 --ulimit memlock=-1 --cap-add IPC_LOCK \
+        -v /dev/hugepages:/dev/hugepages -v "$PWD/conf":/opt/bess/bessctl/conf \
+        --device=/dev/vfio/vfio --device=/dev/vfio/176 \
+        upf-bess:"$(<VERSION)" -grpc-url=0.0.0.0:10514
+
+docker exec -it pktgen_sim ./bessctl run pktgen_sim
+```
 
 ## Troubleshooting
 
@@ -477,34 +488,4 @@ reading from file /tmp/tmpUBTGau, link-type EN10MB (Ethernet)
 00:03:08.130884 IP 0.0.0.0.bootpc > 255.255.255.255.bootps: BOOTP/DHCP, Request from 68:05:ca:37:e1:38 (oui Unknown), length 300
 00:03:08.294573 STP 802.1s, Rapid STP, CIST Flags [Learn, Forward], length 102
 00:03:10.247193 STP 802.1s, Rapid STP, CIST Flags [Learn, Forward], length 102
-```
-
-## Network Token Functions
-
-OMEC includes a Network Token Function (NTF) which provides preliminary support
-for Network Tokens, a new protocol to expose datapath services to end users and
-application providers. More details are available at [networktokens.org](https://networktokens.org)
-
-In order to compile NTF support, update [`conf/upf.jsonc`](conf/upf.jsonc) as follows:
-
-```patch
-diff --git a/conf/upf.jsonc b/conf/upf.jsonc
-index f8f4e4e..c052755 100644
---- a/conf/upf.jsonc
-+++ b/conf/upf.jsonc
-@@ -86,7 +86,7 @@
-     "resp_timeout": "2s",
-
-     // Whether to enable Network Token Functions
--    "enable_ntf": false,
-+    "enable_ntf": true,
-
-     // [Optional] Whether to enable End Marker Support
-     // "enable_end_marker": false,
-```
-
-And run the [scripts/docker_setup.sh](scripts/docker_setup.sh) as follows:
-
-```bash
-ENABLE_NTF=1 ./scripts/docker_setup.sh
 ```

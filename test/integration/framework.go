@@ -4,22 +4,17 @@
 package integration
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"net"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/omec-project/pfcpsim/pkg/pfcpsim"
-	"github.com/omec-project/upf-epc/internal/p4constants"
 	"github.com/omec-project/upf-epc/logger"
 	"github.com/omec-project/upf-epc/pfcpiface"
 	"github.com/omec-project/upf-epc/pkg/fake_bess"
-	"github.com/omec-project/upf-epc/test/integration/providers"
-	v1 "github.com/p4lang/p4runtime/go/p4/v1"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	"go.uber.org/zap"
 )
@@ -27,23 +22,9 @@ import (
 // this file should contain all the struct defs/constants used among different test cases.
 
 const (
-	ConfigPath             = "/tmp/upf.jsonc"
-	ContainerNamePFCPAgent = "pfcpiface"
-	ContainerNameMockUP4   = "mock-up4"
-	ImageNamePFCPAgent     = "upf-epc-pfcpiface:integration"
-	ImageNameMockUP4       = "docker.io/opennetworking/mn-stratum:21.12"
-	DockerTestNetwork      = "testnet"
-
-	EnvMode     = "MODE"
-	EnvDatapath = "DATAPATH"
-
-	DatapathUP4  = "up4"
-	DatapathBESS = "bess"
-
-	ModeDocker = "docker"
-	ModeNative = "native"
-
+	ConfigPath       = "/tmp/upf.jsonc"
 	defaultSDFFilter = "permit out udp from any to assigned 80-80"
+	sdfFilterUDP80   = "permit out udp from any 80-80 to assigned"
 
 	ueAddress    = "17.0.0.1"
 	upfN3Address = "198.18.0.1"
@@ -54,14 +35,12 @@ const (
 	ActionBuffer  uint8 = 0x4
 	ActionNotify  uint8 = 0x8
 
-	srcIfaceAccess = 0x1
-	srcIfaceCore   = 0x2
-
-	directionUplink   = 0x1
-	directionDownlink = 0x2
-
-	p4InfoPath       = "../../conf/p4/bin/p4info.txt"
-	deviceConfigPath = "../../conf/p4/bin/bmv2.json"
+	localhostAltIP = "127.0.0.8"
+	localhostIP    = "127.0.0.1"
+	// pfcpSimIP is where the simulated SMF binds the PFCP port. Not 127.0.0.1: the agent tests in
+	// pfcpiface listen on 127.0.0.1:8805, and go test ./... runs both packages at once.
+	pfcpSimIP      = "127.0.0.9"
+	anyIPv4Address = "0.0.0.0"
 )
 
 type UEState uint8
@@ -124,29 +103,18 @@ type appFilter struct {
 	appPort      portRange
 }
 
-type sliceMeter struct {
-	rate    int64
-	burst   int64
-	sliceID uint8
-	TC      uint8
-}
-
-type p4RtValues struct {
+type ueSessionConfig struct {
 	tc        uint8
 	ueAddress string
-
-	appFilter  appFilter
-	sliceMeter *sliceMeter
-
-	pdrs []*ie.IE
-	fars []*ie.IE
-	qers []*ie.IE
+	appFilter appFilter
+	pdrs      []*ie.IE
+	fars      []*ie.IE
+	qers      []*ie.IE
 }
 
 type testCase struct {
-	input       *pfcpSessionData
-	sliceConfig *pfcpiface.NetworkSlice
-	expected    p4RtValues
+	input    *pfcpSessionData
+	expected ueSessionConfig
 
 	desc string
 
@@ -156,22 +124,26 @@ type testCase struct {
 
 func init() {
 	logger.SetLogLevel(zap.DebugLevel)
-	providers.MustPullDockerImage(ImageNameMockUP4)
-	providers.MustCreateNetworkIfNotExists(DockerTestNetwork)
 }
+
+// pollInterval is how often setup checks whether the BESS fake and the PFCP Agent are ready.
+// A ticker fires first after one full interval, so this is also the minimum wait of each check.
+const pollInterval = 20 * time.Millisecond
 
 func IsConnectionOpen(network string, host string, port string) bool {
 	target := net.JoinHostPort(host, port)
 
 	switch network {
 	case "udp":
-		ln, err := net.Listen(network, target)
+		var lc net.ListenConfig
+		pc, err := lc.ListenPacket(context.Background(), network, target)
 		if err != nil {
 			return true
 		}
-		ln.Close()
+		pc.Close()
 	case "tcp":
-		conn, err := net.DialTimeout(network, target, time.Second*3)
+		d := net.Dialer{Timeout: time.Second * 3}
+		conn, err := d.DialContext(context.Background(), network, target)
 		if err != nil {
 			return false
 		}
@@ -187,7 +159,7 @@ func IsConnectionOpen(network string, host string, port string) bool {
 
 func waitForPortOpen(net string, host string, port string) error {
 	timeout := time.After(5 * time.Second)
-	ticker := time.NewTicker(500 * time.Millisecond)
+	ticker := time.NewTicker(pollInterval)
 
 	// Keep trying until we're timed out or get a result/error
 	for {
@@ -203,10 +175,11 @@ func waitForPortOpen(net string, host string, port string) error {
 }
 
 // waitForPFCPAssociationSetup checks if PFCP Agent is started by trying to create PFCP association.
-// It retries every 1.5 seconds (0.5 seconds of interval between tries + 1 seconds that PFCP Client waits for response).
+// It retries every ~1 second while the agent is down (the 1 second that PFCP Client waits for a response
+// plus pollInterval between tries).
 func waitForPFCPAssociationSetup(pfcpClient *pfcpsim.PFCPClient) error {
 	timeout := time.After(30 * time.Second)
-	ticker := time.NewTicker(500 * time.Millisecond)
+	ticker := time.NewTicker(pollInterval)
 
 	// Decrease timeout to wait for PFCP responses.
 	// This decreases time to wait for PFCP Agent to start.
@@ -226,81 +199,8 @@ func waitForPFCPAssociationSetup(pfcpClient *pfcpsim.PFCPClient) error {
 	}
 }
 
-func waitForMockUP4ToStart() error {
-	return waitForPortOpen("tcp", "127.0.0.1", "50001")
-}
-
 func waitForBESSFakeToStart() error {
-	return waitForPortOpen("tcp", "127.0.0.1", "10514")
-}
-
-func isDatapathUP4() bool {
-	return os.Getenv(EnvDatapath) == DatapathUP4
-}
-
-func initForwardingPipelineConfig() {
-	p4rtClient, err := providers.ConnectP4rt("127.0.0.1:50001", true)
-	if err != nil {
-		panic("Cannot init forwarding pipeline config: " + err.Error())
-	}
-	defer providers.DisconnectP4rt()
-
-	_, err = p4rtClient.SetFwdPipe(deviceConfigPath, p4InfoPath, 0)
-	if err != nil {
-		panic("Cannot init forwarding pipeline config: " + err.Error())
-	}
-}
-
-// initCounterValues is a helper function that initializes counters values to 1.
-// The initialization is required to check if counter cells are properly cleared
-// on session establishment by PFCP Agent.
-func mustInitCountersWithDummyValue() {
-	p4rtClient, err := providers.ConnectP4rt("127.0.0.1:50001", true)
-	if err != nil {
-		panic("Cannot init counter values: " + err.Error())
-	}
-	defer providers.DisconnectP4rt()
-
-	igCounterName := p4constants.GetCounterIDToNameMap()[p4constants.CounterPreQosPipePreQosCounter]
-	egCounterName := p4constants.GetCounterIDToNameMap()[p4constants.CounterPostQosPipePostQosCounter]
-
-	for i, maxSize := uint64(0), p4constants.CounterSizePreQosPipePreQosCounter; i < maxSize; i++ {
-		dummyValue := &v1.CounterData{
-			ByteCount:   1,
-			PacketCount: 1,
-		}
-
-		if err := p4rtClient.ModifyCounterEntry(igCounterName, int64(i), dummyValue); err != nil {
-			panic(err)
-		}
-
-		if err := p4rtClient.ModifyCounterEntry(egCounterName, int64(i), dummyValue); err != nil {
-			panic(err)
-		}
-	}
-}
-
-func MustStartMockUP4() {
-	providers.MustRunDockerContainer(ContainerNameMockUP4, ImageNameMockUP4, "--topo single", "127.0.0.1", []string{"50001/tcp"}, "", DockerTestNetwork)
-	err := waitForMockUP4ToStart()
-	if err != nil {
-		panic(err)
-	}
-	initForwardingPipelineConfig()
-	mustInitCountersWithDummyValue()
-}
-
-func MustStopMockUP4() {
-	providers.MustStopDockerContainer(ContainerNameMockUP4)
-}
-
-func MustStartPFCPAgent() {
-	providers.MustRunDockerContainer(ContainerNamePFCPAgent, ImageNamePFCPAgent, "-config /config/upf.jsonc",
-		"127.0.0.8", []string{"8805/udp", "8080/tcp"}, "/tmp:/config", DockerTestNetwork)
-}
-
-func MustStopPFCPAgent() {
-	providers.MustStopDockerContainer(ContainerNamePFCPAgent)
+	return waitForPortOpen("tcp", localhostIP, "10514")
 }
 
 func setup(t *testing.T, configType uint32) {
@@ -308,102 +208,66 @@ func setup(t *testing.T, configType uint32) {
 	// 		 the registry in a bad state. Use custom registries to avoid global state.
 	prometheus.DefaultRegisterer = prometheus.NewRegistry()
 
-	switch os.Getenv(EnvDatapath) {
-	case DatapathBESS:
-		bessFake = fake_bess.NewFakeBESS()
-		go func() {
-			if err := bessFake.Run(":10514"); err != nil {
-				panic(err)
-			}
-		}()
-
-		err := waitForBESSFakeToStart()
-		require.NoErrorf(t, err, "failed to start BESS fake: %v", err)
-	case DatapathUP4:
-		MustStartMockUP4()
+	bessFake = fake_bess.NewFakeBESS()
+	go func() {
+		if err := bessFake.Run(":10514"); err != nil {
+			panic(err)
+		}
+	}()
+	err := waitForBESSFakeToStart()
+	if err != nil {
+		t.Fatalf("failed to start BESS fake: %v", err)
 	}
 
-	switch os.Getenv(EnvMode) {
-	case ModeDocker:
-		jsonConf, _ := json.Marshal(GetConfig(os.Getenv(EnvDatapath), configType))
-		err := os.WriteFile(ConfigPath, jsonConf, os.ModePerm)
-		require.NoError(t, err)
-		MustStartPFCPAgent()
-	case ModeNative:
-		upfConf := GetConfig(os.Getenv(EnvDatapath), configType)
-		upfConf.N4Addr = "127.0.0.8"
-		pfcpAgent = pfcpiface.NewPFCPIface(upfConf)
-		go pfcpAgent.Run()
-	default:
-		t.Fatal("Unexpected test mode")
+	upfConf := GetConfig(configType)
+	upfConf.N4Addr = localhostAltIP
+	pfcpAgent, err = pfcpiface.NewPFCPIface(upfConf)
+	if err != nil {
+		t.Fatalf("failed to create the PFCP agent: %v", err)
 	}
 
-	pfcpClient = pfcpsim.NewPFCPClient("127.0.0.1")
-	err := pfcpClient.ConnectN4("127.0.0.8")
-	require.NoErrorf(t, err, "failed to connect to UPF")
+	go func() {
+		if runErr := pfcpAgent.Run(); runErr != nil {
+			t.Errorf("PFCP agent: %v", runErr)
+		}
+	}()
+
+	pfcpClient = pfcpsim.NewPFCPClient(pfcpSimIP)
+	errConn := pfcpClient.ConnectN4(localhostAltIP)
+	if errConn != nil {
+		t.Fatalf("failed to connect to UPF: %v", errConn)
+	}
 
 	// wait for PFCP Agent to initialize, blocking
 	err = waitForPFCPAssociationSetup(pfcpClient)
-	require.NoErrorf(t, err, "failed to start PFCP Agent: %v", err)
+	if err != nil {
+		t.Fatalf("failed to start PFCP Agent: %v", err)
+	}
 }
 
 func teardown(t *testing.T) {
 	if pfcpClient.IsAssociationAlive() {
 		err := pfcpClient.TeardownAssociation()
-		require.NoError(t, err)
+		if err != nil {
+			t.Errorf("Failed to teardown association: %v", err)
+		}
 	}
 
 	if pfcpClient != nil {
 		pfcpClient.DisconnectN4()
 	}
 
-	switch os.Getenv(EnvMode) {
-	case ModeDocker:
-		err := os.Remove(ConfigPath)
-		require.NoError(t, err)
+	pfcpAgent.Stop()
 
-		// leave for troubleshooting
-		if !t.Failed() {
-			MustStopPFCPAgent()
-			MustStopMockUP4()
-		}
-	case ModeNative:
-		pfcpAgent.Stop()
-	default:
-		t.Fatal("Unexpected test mode")
-	}
-
-	switch os.Getenv(EnvDatapath) {
-	case DatapathBESS:
-		if bessFake != nil {
-			bessFake.Stop()
-		}
+	if bessFake != nil {
+		bessFake.Stop()
 	}
 }
 
-func verifyEntries(t *testing.T, testdata *pfcpSessionData, expectedValues p4RtValues, ueState UEState) {
-	switch os.Getenv(EnvDatapath) {
-	case DatapathUP4:
-		verifyP4RuntimeEntries(t, testdata, expectedValues, ueState)
-	case DatapathBESS:
-		verifyBessEntries(t, bessFake, expectedValues)
-	}
-}
-
-func verifySliceMeter(t *testing.T, expectedValues p4RtValues) {
-	switch os.Getenv(EnvDatapath) {
-	case DatapathUP4:
-		verifyP4RuntimeSliceMeter(t, expectedValues)
-	case DatapathBESS:
-		t.Skip("Unimplemented")
-	}
+func verifyEntries(t *testing.T, expectedValues ueSessionConfig) {
+	verifyBessEntries(t, bessFake, expectedValues)
 }
 
 func verifyNoEntries(t *testing.T) {
-	switch os.Getenv(EnvDatapath) {
-	case DatapathUP4:
-		verifyNoP4RuntimeEntries(t)
-	case DatapathBESS:
-		verifyNoBessRuntimeEntries(t, bessFake)
-	}
+	verifyNoBessRuntimeEntries(t, bessFake)
 }

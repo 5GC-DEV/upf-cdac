@@ -5,8 +5,11 @@ package pfcpiface
 
 import (
 	"errors"
+	"fmt"
 	"net"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/omec-project/upf-epc/logger"
 	"github.com/wmnsk/go-pfcp/ie"
@@ -18,10 +21,19 @@ var (
 	ErrWriteToDatapath = errors.New("write to datapath failed")
 	ErrAssocNotFound   = errors.New("no association found for NodeID")
 	ErrAllocateSession = errors.New("unable to allocate new PFCP session")
+	ErrNodeIDMissing   = errors.New("mandatory Node ID IE missing")
+	ErrCPFSEIDMissing  = errors.New("mandatory CPF-SEID IE missing")
+	ErrCauseMissing    = errors.New("mandatory Cause IE missing")
+	ErrAssocReleasing  = errors.New("the PFCP association is being released")
 )
 
 func (pConn *PFCPConn) handleSessionEstablishmentRequest(msg message.Message) (message.Message, error) {
 	upf := pConn.upf
+
+	// Taken before the deferred cleanup below is registered, so that it is released
+	// after the cleanup has run: the cleanup writes the store too.
+	pConn.sessionsMu.Lock()
+	defer pConn.sessionsMu.Unlock()
 
 	sereq, ok := msg.(*message.SessionEstablishmentRequest)
 	if !ok {
@@ -42,12 +54,38 @@ func (pConn *PFCPConn) handleSessionEstablishmentRequest(msg message.Message) (m
 		return pfdres, errUnmarshal(err)
 	}
 
+	if sereq.NodeID == nil {
+		logger.PfcpLog.Warnln("Session Establishment Request missing mandatory NodeID IE")
+		pfdres := message.NewSessionEstablishmentResponse(0,
+			0,
+			0,
+			sereq.SequenceNumber,
+			0,
+			ie.NewCause(ie.CauseMandatoryIEMissing),
+			ie.NewOffendingIE(ie.NodeID),
+		)
+		return pfdres, errUnmarshal(ErrNodeIDMissing)
+	}
+
 	nodeID, err := sereq.NodeID.NodeID()
 	if err != nil {
 		return errUnmarshalReply(err, sereq.NodeID)
 	}
 
 	/* Read fseid from the IE */
+	if sereq.CPFSEID == nil {
+		logger.PfcpLog.Warnln("Session Establishment Request without CPF-SEID from nodeID:", nodeID)
+		pfdres := message.NewSessionEstablishmentResponse(0,
+			0,
+			0,
+			sereq.SequenceNumber,
+			0,
+			ie.NewCause(ie.CauseMandatoryIEMissing),
+			ie.NewOffendingIE(ie.FSEID),
+		)
+		return pfdres, errUnmarshal(ErrCPFSEIDMissing)
+	}
+
 	fseid, err := sereq.CPFSEID.FSEID()
 	if err != nil {
 		return errUnmarshalReply(err, sereq.CPFSEID)
@@ -66,6 +104,7 @@ func (pConn *PFCPConn) handleSessionEstablishmentRequest(msg message.Message) (m
 			pConn.nodeID.localIE,
 			ie.NewCause(cause),
 		)
+		seres.FailedRuleID = failedRuleID(err)
 
 		return seres, errProcess(err)
 	}
@@ -76,33 +115,76 @@ func (pConn *PFCPConn) handleSessionEstablishmentRequest(msg message.Message) (m
 		return errProcessReply(ErrAssocNotFound, ie.CauseNoEstablishedPFCPAssociation)
 	}
 
+	// Checked before the first side effect: NewPFCPSession counts the session, and
+	// parsing a CHOOSE PDR allocates an address.
+	if pConn.IsShutdown() {
+		return errProcessReply(ErrAssocReleasing, ie.CauseNoEstablishedPFCPAssociation)
+	}
+
 	session, ok := pConn.NewPFCPSession(remoteSEID)
 	if !ok {
 		return errProcessReply(ErrAllocateSession,
 			ie.CauseNoResourcesAvailable)
 	}
 
+	// From here the session holds resources before it is known whether it will exist:
+	// NewPFCPSession has counted it, and parsing a CHOOSE PDR allocates the UE address
+	// (parse_pdr.go) as a side effect of reading it. A rejected establishment is not
+	// stored and the control plane is handed no F-SEID for it, so nothing else will
+	// give either back -- not a deletion request, not the association teardown. The one
+	// rejection that is stored, a rollback that did not finish, is below. Every way out
+	// of this function short of storing the session is a return, and several of
+	// them are inside the parse loops below, so the cleanup is deferred rather than
+	// repeated.
+	stored := false
+
+	defer func() {
+		if stored {
+			return
+		}
+
+		upf.ippool.Release(session.localSEID)
+		pConn.RemoveSession(session)
+	}()
+
 	addPDRs := make([]pdr, 0, MaxItems)
 	addFARs := make([]far, 0, MaxItems)
 	addQERs := make([]qer, 0, MaxItems)
 
+	// The F-TEID allocated for each CHOOSE ID in this request. PDRs that carry the same
+	// CHOOSE ID share one F-TEID; the clauses group by the value alone and set no interface
+	// condition (TS 29.244 clauses 5.5.3 and 8.2.3). The scope is one request, and only
+	// Establishment allocates here. It is how a control plane gives the uplink PDRs of a PDU
+	// session the one TEID it tells the RAN.
+	chosen := make(map[uint8]uint32)
+
 	for _, cPDR := range sereq.CreatePDR {
 		var p pdr
 		if err = p.parsePDR(cPDR, session.localSEID, pConn.appPFDs, upf.ippool); err != nil {
-			return errProcessReply(err, ie.CauseRequestRejected)
+			return errProcessReply(err, refusalCause(err))
 		}
 
 		if p.UPAllocateFteid {
-			var fteid uint32
-			// fteid, err = pConn.upf.fteidGenerator.Allocate()
-			if pConn.upf.fteidGenerator == nil {
-				logger.PfcpLog.Warnf("fteid is nill")
-				pConn.upf.fteidGenerator = NewFTEIDGenerator()
+			fteid, shared := uint32(0), false
+			if p.hasChooseID {
+				fteid, shared = chosen[p.chooseID]
 			}
-			fteid, err = pConn.upf.fteidGenerator.Allocate()
-			if err != nil {
-				return errProcessReply(err, ie.CauseNoResourcesAvailable)
+
+			if !shared {
+				if pConn.upf.fteidGenerator == nil {
+					logger.PfcpLog.Warnf("fteid is nil")
+					pConn.upf.fteidGenerator = NewFTEIDGenerator()
+				}
+				fteid, err = pConn.upf.fteidGenerator.Allocate()
+				if err != nil {
+					return errProcessReply(err, ie.CauseNoResourcesAvailable)
+				}
+
+				if p.hasChooseID {
+					chosen[p.chooseID] = fteid
+				}
 			}
+
 			p.tunnelTEID = fteid
 			p.tunnelTEIDMask = 0xFFFFFFFF
 			p.tunnelIP4Dst = ip2int(upf.accessIP)
@@ -117,7 +199,7 @@ func (pConn *PFCPConn) handleSessionEstablishmentRequest(msg message.Message) (m
 	for _, cFAR := range sereq.CreateFAR {
 		var f far
 		if err = f.parseFAR(cFAR, session.localSEID, upf, create); err != nil {
-			return errProcessReply(err, ie.CauseRequestRejected)
+			return errProcessReply(err, refusalCause(err))
 		}
 
 		f.fseidIP = fseidIP
@@ -128,7 +210,7 @@ func (pConn *PFCPConn) handleSessionEstablishmentRequest(msg message.Message) (m
 	for _, cQER := range sereq.CreateQER {
 		var q qer
 		if err = q.parseQER(cQER, session.localSEID); err != nil {
-			return errProcessReply(err, ie.CauseRequestRejected)
+			return errProcessReply(err, refusalCause(err))
 		}
 
 		q.fseidIP = fseidIP
@@ -136,8 +218,23 @@ func (pConn *PFCPConn) handleSessionEstablishmentRequest(msg message.Message) (m
 		addQERs = append(addQERs, q)
 	}
 
+	// URRs are measured and reported by this agent, not written to the datapath. A
+	// UPF that does not report usage ignores them, as it always has.
+	if upf.enableUsageReporting {
+		now := time.Now()
+
+		for _, cURR := range sereq.CreateURR {
+			var u urr
+			if u, _, err = parseURR(cURR, true); err != nil {
+				return errProcessReply(err, refusalCause(err))
+			}
+
+			session.CreateURR(u, now)
+		}
+	}
+
 	session.MarkSessionQer(session.qers)
-	// FIXME: since PacketForwardingRules doesn't store pointers,
+	// TODO: since PacketForwardingRules doesn't store pointers,
 	//  we must also mark session QERs in addQERs.
 	//  We need a kind of refactoring to clean it up.
 	session.MarkSessionQer(addQERs)
@@ -150,12 +247,73 @@ func (pConn *PFCPConn) handleSessionEstablishmentRequest(msg message.Message) (m
 		qers: addQERs,
 	}
 
-	cause := upf.SendMsgToUPF(upfMsgTypeAdd, session.PacketForwardingRules, updated)
-	if cause != ie.CauseRequestAccepted {
-		pConn.RemoveSession(session)
+	cause, addFinished := upf.SendMsgToUPFWithCompletion(upfMsgTypeAdd, session.PacketForwardingRules, updated)
+	if cause == ie.CauseRequestRejected {
+		// The batch reported a failure, which means it completed and some of its rules
+		// may be programmed. Take them out before forgetting the session: nothing else
+		// will, because the session is not stored on this path unless this removal fails
+		// to finish, and the SMF has no F-SEID to release. Best effort -- a datapath that
+		// just refused a write may refuse this one too, and there is nothing further to
+		// report it to.
+		delCause, finished := upf.SendMsgToUPFWithCompletion(
+			upfMsgTypeDel, session.PacketForwardingRules, PacketForwardingRules{})
+		if !addFinished || !finished {
+			// A removal that did not finish may have left any of the rules the refused
+			// batch programmed, and once the session is forgotten nothing names them: the
+			// control plane has no F-SEID to delete. Nor does a finished one help when the
+			// batch itself did not finish: a rule whose RPC failed can still land after
+			// the removal has. So the session is stored after all, holding its rules and
+			// -- where this UPF allocates it -- its UE address, and the association
+			// teardown removes it like any other. The establishment is still refused.
+			logger.PfcpLog.Warnln("the rollback of a rejected session did not finish; " +
+				"keeping the session until the association is torn down")
+
+			// Set whether or not the store takes the session. If it refuses -- which it
+			// does only for a local SEID of zero -- nothing names the rules either way,
+			// and letting the cleanup run would hand the address to another UE while a
+			// rule the rollback did not remove may still match it. Holding it is the
+			// cheaper failure.
+			stored = true
+
+			// It is kept for its rules, and holds no URRs: the establishment was refused,
+			// so no usage is reported for it.
+			session.urrs = nil
+
+			err = pConn.store.PutSession(session)
+			if err != nil {
+				logger.PfcpLog.Errorf("failed to put PFCP session to store: %v", err)
+			}
+
+			return errProcessReply(ErrWriteToDatapath, ie.CauseRequestRejected)
+		}
+
+		if delCause == ie.CauseRequestRejected {
+			// A rule that could not be translated (`CreatePortRangeCartesianProduct`)
+			// or marshalled was never programmed either, so there is nothing to strand,
+			// and that is exactly what happens when the add was refused for the same
+			// reason. Still the only thing that reaches here after this change: every
+			// non-ENOENT answer the three CommandDelete implementations can give is an
+			// EINVAL about argument shape, which is static and would have failed the
+			// matching add long before, and none of them can refuse to remove a rule
+			// they do hold -- WildcardMatch's DelEntry cannot report failure at all and
+			// Qos discards its table's result.
+			//
+			// If one ever can, the deferred cleanup above stops being safe to run
+			// unconditionally on this return: the address would go back to the pool
+			// while a PDR still matched it, and no stored session would be left to
+			// delete that PDR. The returns before the datapath is reached are not
+			// exposed to it -- nothing was programmed for them to strand.
+			// Fixing either module to report a refused delete has to come with a way to
+			// hold the allocation back here.
+			logger.PfcpLog.Warnln("the rollback of a rejected session reported a failure; " +
+				"no rule the datapath holds is known to be stranded")
+		}
+
 		return errProcessReply(ErrWriteToDatapath,
 			cause)
 	}
+
+	stored = true
 
 	err = pConn.store.PutSession(session)
 	if err != nil {
@@ -189,6 +347,40 @@ func (pConn *PFCPConn) handleSessionEstablishmentRequest(msg message.Message) (m
 func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (message.Message, error) {
 	upf := pConn.upf
 
+	// End markers are sent once sessionsMu is released, by a defer registered before it.
+	// A send can block -- bess queues them on a bounded channel whose drain loop may not
+	// be running -- and nothing about them needs the store, so a send that blocks stalls
+	// this association's reader, as it always could, but not its teardown.
+	var endMarkers [][]byte
+
+	defer func() {
+		if len(endMarkers) == 0 {
+			return
+		}
+
+		if err := upf.SendEndMarkers(&endMarkers); err != nil {
+			logger.PfcpLog.Errorln("sending End Markers Failed:", err)
+		}
+	}()
+
+	// Usage is credited to URRs through the PDRs that measure them. A message that
+	// removes a URR, or leaves one without a PDR, reports its usage in the response, and
+	// one that removes or updates a PDR changes which URR the PDR's traffic is credited
+	// to, so the counts the datapath holds are credited first, under the rules they were
+	// counted under. The read credits
+	// every session, under each association's sessionsMu, so it is done before this
+	// one's is taken. The session is looked up without the lock only to skip the read when
+	// it has no URRs.
+	if r, ok := msg.(*message.SessionModificationRequest); ok && upf.enableUsageReporting &&
+		len(r.RemoveURR)+len(r.RemovePDR)+len(r.UpdatePDR) > 0 {
+		if s, held := pConn.store.GetSession(r.SEID()); held && len(s.urrs) > 0 {
+			pConn.drainUsage()
+		}
+	}
+
+	pConn.sessionsMu.Lock()
+	defer pConn.sessionsMu.Unlock()
+
 	smreq, ok := msg.(*message.SessionModificationRequest)
 	if !ok {
 		return nil, errUnmarshal(errMsgUnexpectedType)
@@ -196,16 +388,53 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 
 	var remoteSEID uint64
 
-	sendError := func(err error, cause uint8) (message.Message, error) {
-		logger.PfcpLog.Errorf("sendError: cause=%d err=%v", cause, err)
+	// Set just before the modification is written to the datapath, and consulted by
+	// every refusal after it. Nil until then, because a message refused while it is
+	// still being parsed has changed nothing to put back. It returns the rules it
+	// removed, and whether the datapath is known to hold none of them: the message's own
+	// write finished, and both of the rollback's were confirmed -- finished, and neither
+	// refused.
+	var rollBack func() (PacketForwardingRules, bool)
+
+	// Whether the session held a UE address before this message, set once it is found.
+	// Parsing a CHOOSE PDR reserves one for a session that has none, and a refused
+	// message has to leave the session as if it had not been received (TS 29.244 clause
+	// 6.3.3.3). Kept, the address is one the control plane was never told of -- and, with
+	// a pool per DNN, one from the pool of a Network Instance the retry may not name,
+	// which Allocate then refuses.
+	heldAddress := true
+
+	sendError := func(err error) (message.Message, error) {
+		// Before the datapath was written there is nothing to undo. After it, the
+		// address goes back only if the rollback is confirmed: a rule it did not remove
+		// may still match the address, and handing that to another UE is the worse
+		// failure, so the session keeps it until it is deleted -- and keeps the rules
+		// too, since the session's own rules do not name them and its deletion would
+		// otherwise release the address while they survive.
+		rolledBack := true
+		if rollBack != nil {
+			var removed PacketForwardingRules
+
+			removed, rolledBack = rollBack()
+			if !rolledBack {
+				pConn.keepUnconfirmedRules(smreq.SEID(), removed)
+			}
+		}
+
+		if !heldAddress && rolledBack {
+			upf.ippool.Release(smreq.SEID())
+		}
+
+		logger.PfcpLog.Errorln(err)
 
 		smres := message.NewSessionModificationResponse(0, /* MO?? <-- what's this */
 			0,                    /* FO <-- what's this? */
 			remoteSEID,           /* seid */
 			smreq.SequenceNumber, /* seq # */
 			0,                    /* priority */
-			ie.NewCause(cause),
+			ie.NewCause(refusalCause(err)),
 		)
+		smres.FailedRuleID = failedRuleID(err)
 
 		return smres, err
 	}
@@ -215,10 +444,29 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 
 	session, ok := pConn.store.GetSession(localSEID)
 	if !ok {
-		logger.PfcpLog.Errorf("session not found for localSEID=%d", localSEID)
-		return sendError(ErrNotFoundWithParam("PFCP session", "localSEID", localSEID), ie.CauseRequestRejected)
+		// Teardown removes sessions after releasing sessionsMu, so while the association
+		// is shutting down a miss may be a session it has just removed.
+		if pConn.IsShutdown() {
+			return message.NewSessionModificationResponse(0, 0, 0, smreq.SequenceNumber, 0,
+				ie.NewCause(ie.CauseNoEstablishedPFCPAssociation)), ErrAssocReleasing
+		}
+
+		// 29.244 clause 7.2.2.4.2: a message for a session this node has no context for
+		// is answered "Session context not found", under header SEID 0.
+		err := ErrNotFoundWithParam("PFCP session", "localSEID", localSEID)
+		logger.PfcpLog.Errorln(err)
+
+		return message.NewSessionModificationResponse(0, 0, 0, smreq.SequenceNumber, 0,
+			ie.NewCause(ie.CauseSessionContextNotFound)), err
 	}
-	logger.PfcpLog.Debugf("session found: localSEID=%d remoteSEID=%d", localSEID, session.remoteSEID)
+
+	// Parse into rules of our own. Every loop below can still refuse the message, and a
+	// refusal tells the control plane the session is unchanged -- which it is not if
+	// the rules that did parse have already been written through the slices this copy
+	// shares with the store. The PutSession at the end is what publishes them, and
+	// before keeps what the session had for the rollback.
+	before := session.PacketForwardingRules
+	session.PacketForwardingRules = before.Clone()
 	var fseidIP uint32
 
 	if smreq.CPFSEID != nil {
@@ -237,6 +485,27 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 	}
 
 	remoteSEID = session.remoteSEID
+	heldAddress = upf.ippool.Holds(localSEID)
+
+	// Checked before the first side effect: parsing a CHOOSE PDR allocates an address.
+	if pConn.IsShutdown() {
+		return message.NewSessionModificationResponse(0, 0, remoteSEID, smreq.SequenceNumber, 0,
+			ie.NewCause(ie.CauseNoEstablishedPFCPAssociation)), ErrAssocReleasing
+	}
+
+	// A query asks for usage reports in the response (clause 5.2.2.3.1), which this UPF
+	// does not send. HasQAURR reads flags it cannot read as unset, so they are read first.
+	if upf.enableUsageReporting {
+		if smreq.PFCPSMReqFlags != nil {
+			if _, err := smreq.PFCPSMReqFlags.PFCPSMReqFlags(); err != nil {
+				return sendError(fmt.Errorf("could not read PFCPSMReq-Flags: %w", err))
+			}
+		}
+
+		if len(smreq.QueryURR) > 0 || smreq.PFCPSMReqFlags != nil && smreq.PFCPSMReqFlags.HasQAURR() {
+			return sendError(errQueryNotSupported)
+		}
+	}
 
 	logger.PfcpLog.Debugf("IE counts — CreatePDR:%d CreateFAR:%d CreateQER:%d | UpdatePDR:%d UpdateFAR:%d UpdateQER:%d | RemovePDR:%d RemoveFAR:%d RemoveQER:%d",
 		len(smreq.CreatePDR), len(smreq.CreateFAR), len(smreq.CreateQER),
@@ -265,7 +534,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				localSEID,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		p.fseidIP = fseidIP
@@ -301,7 +570,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				i,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		f.fseidIP = fseidIP
@@ -334,7 +603,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				i,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		q.fseidIP = fseidIP
@@ -348,17 +617,36 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 		)
 	}
 
-	// =========================
-	// Update PDR
-	// =========================
-	logger.PfcpLog.Debugf(
-		"[PFCP][SessionModification] Processing UpdatePDR Count=%d",
-		len(smreq.UpdatePDR),
-	)
+	now := time.Now()
+
+	if upf.enableUsageReporting {
+		for _, cURR := range smreq.CreateURR {
+			u, _, err := parseURR(cURR, true)
+			if err != nil {
+				return sendError(err)
+			}
+
+			session.CreateURR(u, now)
+		}
+
+		for _, uURR := range smreq.UpdateURR {
+			u, has, err := parseURR(uURR, false)
+			if err != nil {
+				return sendError(err)
+			}
+
+			if err = session.UpdateURR(u, has, now); err != nil {
+				logger.PfcpLog.Errorln("session URR update failed", err)
+				continue
+			}
+		}
+	}
+
+	// Everything appended so far was created by this message and did not exist before
+	// it; everything the update loops append replaces a rule that did.
+	createdPDRs, createdFARs, createdQERs := len(addPDRs), len(addFARs), len(addQERs)
 
 	for i, uPDR := range smreq.UpdatePDR {
-		logger.PfcpLog.Infof("[PFCP][UpdatePDR] Parsing UpdatePDR[%d]", i)
-
 		var (
 			p   pdr
 			err error
@@ -370,7 +658,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				i,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		p.fseidIP = fseidIP
@@ -416,7 +704,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				i,
 				err,
 			)
-			return sendError(err, ie.CauseMandatoryIEIncorrect)
+			return sendError(fmt.Errorf("%w: %w", errMandatoryIEIncorrect, err))
 		}
 
 		logger.PfcpLog.Infof(
@@ -441,8 +729,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 			)
 
 			return sendError(
-				errors.New("invalid forwarding policy: FAR ID not found"),
-				ie.CauseInvalidForwardingPolicy,
+				fmt.Errorf("%w: FAR ID not found", errInvalidForwardingPolicy),
 			)
 		}
 
@@ -452,7 +739,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				farID,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		f.fseidIP = fseidIP
@@ -464,7 +751,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				f.farID,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		addFARs = append(addFARs, f)
@@ -498,7 +785,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				i,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		q.fseidIP = fseidIP
@@ -528,7 +815,21 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 	)
 
 	session.MarkSessionQer(session.qers)
-	session.MarkSessionQer(addQERs)
+
+	// Write what the session now holds of the rules this message touched. That is not
+	// the same as what the loops above parsed: an Update following a Create of the same
+	// ID replaces the rule the Create just added, so both versions are among the parsed
+	// rules -- and written together they race, because one batch programs its rules
+	// concurrently, while the session keeps only the second. And a QER's level is the
+	// one the session's marking gave it: marked on the message's own QERs instead, a
+	// message updating one QER alone, or carrying two versions of one, is written to a
+	// table the session does not record it in.
+	addPDRs, createdPDRs = heldVersions(session.pdrs, len(before.pdrs), addPDRs[createdPDRs:],
+		func(p pdr) uint32 { return p.pdrID })
+	addFARs, createdFARs = heldVersions(session.fars, len(before.fars), addFARs[createdFARs:],
+		func(f far) uint32 { return f.farID })
+	addQERs, createdQERs = heldVersions(session.qers, len(before.qers), addQERs[createdQERs:],
+		func(q qer) uint32 { return q.qerID })
 
 	updated := PacketForwardingRules{
 		pdrs: addPDRs,
@@ -536,35 +837,115 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 		qers: addQERs,
 	}
 
-	logger.PfcpLog.Debugf(
-		"[PFCP][SessionModification] Sending Rules To Datapath AddPDRs=%d AddFARs=%d AddQERs=%d",
-		len(addPDRs),
-		len(addFARs),
-		len(addQERs),
-	)
+	// From here the datapath has been asked to change, so every refusal below has to put
+	// it back. A batch that was rejected programmed an unknown subset of its rules
+	// before it was, and the deletion batch further down an unknown subset of the
+	// removals.
+	//
+	// Remove what this message created, then write the rules the session had. The order
+	// is what makes this safe against a Create naming a rule the session already holds:
+	// nothing rejects one, so the created rule can share a datapath key with a rule in
+	// before, and removing it after the restore would take the restored rule with it.
+	// Restoring second cannot go wrong that way, because it re-writes every rule the
+	// session had -- an overwrite for the ones this message never touched, and the way
+	// back for anything the removal above or a rejected deletion batch took out.
+	//
+	// The cost is a window rather than a wrong state: an updated rule that points at a
+	// rule this message created is left pointing at nothing until the restore lands one
+	// batch later, and a packet reaching it is dropped for that moment.
+	//
+	// writeFinished is whether the message's own write finished. One that did not may
+	// still have a PDR add in flight, which can land after both rollback batches have
+	// finished -- and install a rule matching an address this message reserved.
+	var writeFinished bool
 
-	cause := upf.SendMsgToUPF(upfMsgTypeMod, session.PacketForwardingRules, updated)
+	rollBack = func() (PacketForwardingRules, bool) {
+		// What the rollback removes: the rules this message created, and the rules it
+		// updated onto a datapath entry other than the one the session's own version
+		// occupies -- or that have no version of their own before the message at all.
+		// UpdatePDR and UpdateQER find their rule in the session as the message has built
+		// it so far, so an Update following a Create of the same ID replaces the rule that
+		// Create just added, and only that final version is written. The restore writes
+		// nothing for such a rule, so removing it cannot take out anything the restore
+		// puts back.
+		//
+		// The second set is the one nothing else would ever reach. The restore below
+		// re-adds the old key; it does not remove the new one, and the session's later
+		// deletion names the rules the store describes, which are the old ones -- so a
+		// moved entry would sit there for the life of the process, and with a FAR this
+		// message created it would point at a rule the removal is about to take out.
+		//
+		// Only rules that actually moved may go. One whose key did not move occupies the
+		// very entry the restore is about to write, so removing it would blackhole a flow
+		// this message never changed, for the length of two datapath batches.
+		//
+		// The created rules are copied out rather than appended to in place. They are the
+		// front of addPDRs and addQERs, whose tails are the updates the loops below walk,
+		// so appending would write into the range being read. As the loops stand that is
+		// harmless -- an append never reaches past the element just read -- but the copy
+		// is what makes it so a reader does not have to establish that.
+		removePDRs := append([]pdr(nil), addPDRs[:createdPDRs]...)
+		removeQERs := append([]qer(nil), addQERs[:createdQERs]...)
 
-	logger.PfcpLog.Debugf(
-		"[PFCP][SessionModification] Datapath Response Cause=%d",
-		cause,
-	)
+		for _, p := range addPDRs[createdPDRs:] {
+			if was, ok := before.findPDR(p.pdrID); !ok || !p.occupiesSameEntryAs(was) {
+				removePDRs = append(removePDRs, p)
+			}
+		}
+
+		for _, q := range addQERs[createdQERs:] {
+			if was, ok := before.findQER(q.qerID); !ok || !q.occupiesSameEntryAs(was) {
+				removeQERs = append(removeQERs, q)
+			}
+		}
+
+		// A FAR is keyed by its own ID and the session's, so an update cannot move one.
+		remove := PacketForwardingRules{
+			pdrs: removePDRs,
+			fars: addFARs[:createdFARs],
+			qers: removeQERs,
+		}
+
+		// A refused removal of a created rule does not mean the datapath kept it.
+		// commandOutcome would pass a module's refusal of a delete straight through, and
+		// TestSendMsgToUPFRejectsADeleteTheModuleRefused shows that it does -- but no
+		// module produces one for a rule it holds: the codes the three delete paths
+		// return are ENOENT, which counts as success here, and EINVAL for an argument no
+		// stored rule can make. So what reaches here is a rule that could not be
+		// translated or marshalled, which was never programmed either -- the reasoning
+		// the establishment rollback records. A module that learns to refuse a delete of
+		// a rule it holds changes that, and this line with it.
+		//
+		// Whether the removal finished is what sendError needs to give back an address
+		// this message reserved, and a refusal counts against it too: a rule nothing
+		// produces a refusal for today is still not one this code has seen removed.
+		delCause, delFinished := upf.SendMsgToUPFWithCompletion(upfMsgTypeDel, remove, PacketForwardingRules{})
+		if delCause == ie.CauseRequestRejected {
+			logger.PfcpLog.Warnln("could not translate a rule a refused modification created "+
+				"in order to remove it; it was not programmed either, F-SEID:", localSEID)
+		}
+
+		modCause, modFinished := upf.SendMsgToUPFWithCompletion(upfMsgTypeMod, before, before)
+		if modCause == ie.CauseRequestRejected {
+			logger.PfcpLog.Warnln("datapath refused to restore the rules of a refused "+
+				"modification; it may be missing rules this session describes, or holding "+
+				"the refused modification's version of them, F-SEID:", localSEID)
+		}
+
+		return remove, writeFinished && delFinished && modFinished &&
+			delCause != ie.CauseRequestRejected && modCause != ie.CauseRequestRejected
+	}
+
+	cause, finished := upf.SendMsgToUPFWithCompletion(upfMsgTypeMod, session.PacketForwardingRules, updated)
+	writeFinished = finished
 
 	if cause == ie.CauseRequestRejected {
 		logger.PfcpLog.Errorf("[PFCP][SessionModification] Datapath rejected modification")
-		return sendError(ErrWriteToDatapath, cause)
+		return sendError(ErrWriteToDatapath)
 	}
 
 	if upf.enableEndMarker {
-		logger.PfcpLog.Debugf(
-			"[PFCP][SessionModification] Sending EndMarkers Count=%d",
-			len(endMarkerList),
-		)
-
-		err := upf.SendEndMarkers(&endMarkerList)
-		if err != nil {
-			logger.PfcpLog.Errorln("sending End Markers Failed:", err)
-		}
+		endMarkers = endMarkerList
 	}
 
 	delPDRs := make([]pdr, 0, MaxItems)
@@ -589,7 +970,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				i,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		logger.PfcpLog.Debugf(
@@ -604,7 +985,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				pdrID,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		delPDRs = append(delPDRs, *p)
@@ -633,7 +1014,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				i,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		logger.PfcpLog.Debugf(
@@ -648,7 +1029,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				farID,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		delFARs = append(delFARs, *f)
@@ -677,7 +1058,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				i,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		logger.PfcpLog.Debugf(
@@ -692,7 +1073,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 				qerID,
 				err,
 			)
-			return sendError(err, ie.CauseRequestRejected)
+			return sendError(err)
 		}
 
 		delQERs = append(delQERs, *q)
@@ -703,9 +1084,28 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 		)
 	}
 
-	// =========================
-	// Send Delete Rules To Datapath
-	// =========================
+	// The final reports of the URRs this message removes, or leaves without a PDR (clause
+	// 5.2.2.3.1). They are built from the session's copy, so a refusal below leaves the
+	// URRs and their usage in the store for the control plane's retry.
+	var finalReports []usageReport
+
+	if upf.enableUsageReporting {
+		for _, rURR := range smreq.RemoveURR {
+			urrID, err := rURR.URRID()
+			if err != nil {
+				return sendError(err)
+			}
+
+			removed, err := session.RemoveURR(urrID)
+			if err != nil {
+				return sendError(err)
+			}
+
+			finalReports = append(finalReports, removed.finalReports(now)...)
+		}
+
+		finalReports = append(finalReports, session.reportDissociated(before.pdrs, now)...)
+	}
 	deleted := PacketForwardingRules{
 		pdrs: delPDRs,
 		fars: delFARs,
@@ -730,7 +1130,7 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 		logger.PfcpLog.Errorf(
 			"[PFCP][SessionModification] Datapath rejected delete request",
 		)
-		return sendError(ErrWriteToDatapath, cause)
+		return sendError(ErrWriteToDatapath)
 	}
 
 	// =========================
@@ -776,24 +1176,55 @@ func (pConn *PFCPConn) handleSessionModificationRequest(msg message.Message) (me
 		"[PFCP][SessionModification] SessionModificationResponse Created Successfully",
 	)
 
+	for _, r := range finalReports {
+		smres.UsageReport = append(smres.UsageReport, r.inSessionModificationResponse())
+	}
+
 	return smres, nil
 }
 
 func (pConn *PFCPConn) handleSessionDeletionRequest(msg message.Message) (message.Message, error) {
 	upf := pConn.upf
 
+	// The session's URRs report their usage in the response, so the counts the datapath
+	// holds for them are read first, before sessionsMu: the read credits every session,
+	// under each association's. The session is looked up without the lock only to skip
+	// the read when it has no URRs.
+	if r, ok := msg.(*message.SessionDeletionRequest); ok && upf.enableUsageReporting {
+		if s, held := pConn.store.GetSession(r.SEID()); held && len(s.urrs) > 0 {
+			pConn.drainUsage()
+		}
+	}
+
+	pConn.sessionsMu.Lock()
+	defer pConn.sessionsMu.Unlock()
+
 	sdreq, ok := msg.(*message.SessionDeletionRequest)
 	if !ok {
 		return nil, errUnmarshal(errMsgUnexpectedType)
 	}
 
+	// A retransmission of a request this association answered: the session is gone.
+	deletion := deletionKey{localSEID: sdreq.SEID(), seq: sdreq.SequenceNumber}
+	if rsp, answered := pConn.deletions.get(deletion, time.Now()); answered {
+		logger.PfcpLog.Debugln("answering a retransmitted Session Deletion Request for session",
+			deletion.localSEID, "with its response")
+
+		return rsp, nil
+	}
+
+	// Zero until the session is found. The lookup's own refusal is answered separately
+	// below; every refusal after it is for a session the control plane has an SEID for,
+	// and carries it.
+	var remoteSEID uint64
+
 	sendError := func(err error) (message.Message, error) {
 		smres := message.NewSessionDeletionResponse(0, /* MO?? <-- what's this */
-			0,                    /* FO <-- what's this? */
-			0,                    /* seid */
-			sdreq.SequenceNumber, /* seq # */
-			0,                    /* priority */
-			ie.NewCause(ie.CauseSessionContextNotFound), /* accept it blindly for the time being */
+			0,                                    /* FO <-- what's this? */
+			remoteSEID,                           /* seid */
+			sdreq.SequenceNumber,                 /* seq # */
+			0,                                    /* priority */
+			ie.NewCause(ie.CauseRequestRejected), /* accept it blindly for the time being */
 		)
 
 		return smres, err
@@ -804,17 +1235,69 @@ func (pConn *PFCPConn) handleSessionDeletionRequest(msg message.Message) (messag
 
 	session, ok := pConn.store.GetSession(localSEID)
 	if !ok {
-		return sendError(ErrNotFoundWithParam("PFCP session", "localSEID", localSEID))
+		// Teardown removes sessions after releasing sessionsMu, so while the association
+		// is shutting down a miss may be a session it has just removed.
+		if pConn.IsShutdown() {
+			return message.NewSessionDeletionResponse(0, 0, 0, sdreq.SequenceNumber, 0,
+				ie.NewCause(ie.CauseNoEstablishedPFCPAssociation)), ErrAssocReleasing
+		}
+
+		// 29.244 clause 7.2.2.4.2: a message for a session this node has no context for
+		// is answered "Session context not found", under header SEID 0.
+		err := ErrNotFoundWithParam("PFCP session", "localSEID", localSEID)
+
+		return message.NewSessionDeletionResponse(0, 0, 0, sdreq.SequenceNumber, 0,
+			ie.NewCause(ie.CauseSessionContextNotFound)), err
 	}
 
-	cause := upf.SendMsgToUPF(upfMsgTypeDel, session.PacketForwardingRules, PacketForwardingRules{})
-	if cause == ie.CauseRequestRejected {
+	remoteSEID = session.remoteSEID
+
+	// The association's teardown removes this session; removing it here as well would
+	// count it out of the gauge twice.
+	if pConn.IsShutdown() {
+		return message.NewSessionDeletionResponse(0, 0, remoteSEID, sdreq.SequenceNumber, 0,
+			ie.NewCause(ie.CauseNoEstablishedPFCPAssociation)), ErrAssocReleasing
+	}
+
+	// Every URR reports what it measured since its last report, zero or not (clause
+	// 5.2.2.3.1). The reports come from a copy of the URRs: a refused deletion keeps the
+	// session, and its usage is still there for the control plane's retry.
+	var finalReports []usageReport
+
+	if upf.enableUsageReporting {
+		now := time.Now()
+
+		for _, u := range slices.Clone(session.urrs) {
+			finalReports = append(finalReports, u.finalReports(now)...)
+		}
+	}
+
+	// This caller needs more than the cause. A batch that ran out of time is answered
+	// accepted, which elsewhere is the answer that destroys nothing -- but here accepted
+	// is what releases the address and forgets the session, and the session is the only
+	// thing that still names the rules the batch may not have removed. Once it is gone,
+	// no later message can name them: the control plane has been told it is gone too.
+	//
+	// So an unfinished deletion keeps the session and is refused. That costs the session
+	// rather than the rules: a control plane that retries converges, because a delete of a
+	// rule the datapath no longer holds is answered success, and one that does not leaves
+	// the session here until the association is torn down -- counted, logged, and removed
+	// at teardown with its rules still named. Where this UPF allocates the UE addresses it
+	// also holds the address meanwhile, so that no other UE is given one a surviving rule
+	// still matches; where the control plane allocates them there is no pool here to hold
+	// it in, and the address goes back to the control plane's regardless.
+	//
+	// A modification that removes rules must not do the same. Its session is live and is
+	// kept whatever the answer, and refusing would send it into a rollback whose restore
+	// the late removal could then undo. That is why this is decided here and not in
+	// SendMsgToUPF.
+	cause, finished := upf.SendMsgToUPFWithCompletion(
+		upfMsgTypeDel, session.rulesToRemove(), PacketForwardingRules{})
+	if cause == ie.CauseRequestRejected || !finished {
 		return sendError(ErrWriteToDatapath)
 	}
 
-	if err := releaseAllocatedIPs(upf.ippool, &session); err != nil {
-		return sendError(ErrOperationFailedWithReason("session IP dealloc", err.Error()))
-	}
+	upf.ippool.Release(session.localSEID)
 
 	/* delete sessionRecord */
 	pConn.RemoveSession(session)
@@ -828,14 +1311,23 @@ func (pConn *PFCPConn) handleSessionDeletionRequest(msg message.Message) (messag
 		ie.NewCause(ie.CauseRequestAccepted), /* accept it blindly for the time being */
 	)
 
+	for _, r := range finalReports {
+		smres.UsageReport = append(smres.UsageReport, r.inSessionDeletionResponse())
+	}
+
+	pConn.deletions.put(deletion, smres, time.Now())
+
 	return smres, nil
 }
 
-func (pConn *PFCPConn) handleDigestReport(fseid uint64) {
+// handleDigestReport reports a downlink data notification to the control plane, and
+// returns whether this association is the one holding the session. A notification
+// carries only an F-SEID, so the caller cannot know which association owns it and has
+// to offer it around.
+func (pConn *PFCPConn) handleDigestReport(fseid uint64) bool {
 	session, ok := pConn.store.GetSession(fseid)
 	if !ok {
-		logger.PfcpLog.Warnln("no session found for fseid:", fseid)
-		return
+		return false
 	}
 
 	seq := pConn.getSeqNum()
@@ -865,8 +1357,12 @@ func (pConn *PFCPConn) handleDigestReport(fseid uint64) {
 	for _, far := range session.fars {
 		if far.farID == farID {
 			if far.applyAction&ActionNotify == 0 {
+				// This association holds the session, so the notification is answered
+				// here whatever the outcome: offering it on would only find peers that
+				// do not know the F-SEID at all.
 				logger.PfcpLog.Errorln("packet received for forwarding far. discard")
-				return
+
+				return true
 			}
 		}
 	}
@@ -874,26 +1370,71 @@ func (pConn *PFCPConn) handleDigestReport(fseid uint64) {
 	if pdrID == 0 {
 		logger.PfcpLog.Errorln("no Pdr found for downlink")
 
-		return
+		return true
 	}
 
 	srreq.DownlinkDataReport = ie.NewDownlinkDataReport(
 		ie.NewPDRID(uint16(pdrID)))
 
-	logger.PfcpLog.With("F-SEID", fseid, "PDR ID", pdrID).Debugln("sending Downlink Data Report")
+	logger.PfcpLog.With("F-SEID", fseid, "PDR ID", pdrID).Infoln("sending Downlink Data Report")
 
 	pConn.SendPFCPMsg(srreq)
+
+	return true
+}
+
+// pfcpSRRspFlagDROBU is the DROBU bit of the PFCPSRRsp-Flags IE, TS 29.244 8.2.32. It asks
+// the user plane to discard the packets it buffered for the session. go-pfcp offers a
+// HasDROBU helper for PFCPSMReq-Flags but not for these, so the bit is tested here.
+const pfcpSRRspFlagDROBU = 0x01
+
+// reportDropBufferedRequest says when the control plane has asked for buffered packets to
+// be discarded and this element cannot honour it. The BUFF apply action reaches this
+// datapath as notify-only, so there is no store to discard -- honouring DROBU is part of
+// downlink buffering, which is not implemented here. Without this the control plane's log
+// reads as though buffering had been stopped while nothing acted on the request.
+func reportDropBufferedRequest(srres *message.SessionReportResponse) {
+	if srres.PFCPSRRspFlags == nil {
+		return
+	}
+
+	flags, err := srres.PFCPSRRspFlags.PFCPSRRspFlags()
+	if err != nil {
+		logger.PfcpLog.Warnln("could not read PFCPSRRsp-Flags:", err)
+		return
+	}
+
+	if flags&pfcpSRRspFlagDROBU != 0 {
+		logger.PfcpLog.Warnln("DROBU requested for seq, but this datapath notifies rather than buffers, "+
+			"so there is nothing to discard:", srres.SequenceNumber)
+	}
 }
 
 func (pConn *PFCPConn) handleSessionReportResponse(msg message.Message) error {
 	upf := pConn.upf
+
+	pConn.sessionsMu.Lock()
+	defer pConn.sessionsMu.Unlock()
 
 	srres, ok := msg.(*message.SessionReportResponse)
 	if !ok {
 		return errUnmarshal(errMsgUnexpectedType)
 	}
 
-	cause := srres.Cause.Payload[0]
+	if srres.Cause == nil {
+		// Reject responses that omit the mandatory Cause to avoid nil deref on malformed PFCP messages.
+		addr := pConn.RemoteAddr().String()
+		logger.PfcpLog.Warnln("session Report Response without Cause from", addr)
+		return errUnmarshal(ErrCauseMissing)
+	}
+
+	cause, err := srres.Cause.Cause()
+	if err != nil {
+		return errUnmarshal(err)
+	}
+
+	reportDropBufferedRequest(srres)
+
 	if cause == ie.CauseRequestAccepted {
 		return nil
 	}
@@ -903,6 +1444,12 @@ func (pConn *PFCPConn) handleSessionReportResponse(msg message.Message) error {
 	seid := srres.SEID()
 
 	if cause == ie.CauseSessionContextNotFound {
+		// The association's teardown removes this session -- and may already have, since
+		// it removes sessions after releasing sessionsMu, so check before the lookup.
+		if pConn.IsShutdown() {
+			return nil
+		}
+
 		sessItem, ok := pConn.store.GetSession(seid)
 		if !ok {
 			return errProcess(ErrNotFoundWithParam("PFCP session context", "SEID", seid))
@@ -912,14 +1459,102 @@ func (pConn *PFCPConn) handleSessionReportResponse(msg message.Message) error {
 
 		pConn.RemoveSession(sessItem)
 
-		cause := upf.SendMsgToUPF(
-			upfMsgTypeDel, sessItem.PacketForwardingRules, PacketForwardingRules{})
+		// The address goes back to the pool here or never, because nothing can return
+		// it once the session is forgotten -- but only once the removal of its rules has
+		// finished, as at teardown: a rule a removal that did not finish left behind may
+		// still match it, and another UE given it would have its traffic matched too. A
+		// refused removal is released, as at teardown, because what refuses one is a rule
+		// that was never programmed.
+		cause, finished := upf.SendMsgToUPFWithCompletion(
+			upfMsgTypeDel, sessItem.rulesToRemove(), PacketForwardingRules{})
+		if finished {
+			upf.ippool.Release(seid)
+		} else {
+			logger.PfcpLog.Warnln("the removal of a session deleted locally did not finish; "+
+				"holding its UE address until the process restarts, F-SEID:", seid)
+		}
+
 		if cause == ie.CauseRequestRejected {
 			return errProcess(
 				ErrOperationFailedWithParam("delete session from datapath", "seid", seid))
 		}
 
 		return nil
+	}
+
+	return nil
+}
+
+// keepUnconfirmedRules records on the stored session the rules a refused modification's
+// rollback could not confirm it removed, so that the session's removal names them. The
+// store holds the session as it was before the modification, which is the version a
+// refusal leaves in place. sessionsMu is held by the caller.
+func (pConn *PFCPConn) keepUnconfirmedRules(localSEID uint64, rules PacketForwardingRules) {
+	session, ok := pConn.store.GetSession(localSEID)
+	if !ok {
+		return
+	}
+
+	session.keepUnconfirmed(rules)
+
+	if err := pConn.store.PutSession(session); err != nil {
+		logger.PfcpLog.Errorf("failed to put PFCP session to store: %v", err)
+	}
+}
+
+// errQueryNotSupported is a query for usage reports in the Session Modification Response,
+// which this UPF does not send.
+var (
+	errQueryNotSupported       = errors.New("query URR not supported by this UPF")
+	errInvalidForwardingPolicy = errors.New("invalid forwarding policy")
+	errMandatoryIEIncorrect    = errors.New("mandatory IE incorrect")
+)
+
+// causeAllDynamicAddressesAreOccupied is Cause 79 (TS 29.244 clause 8.2.1), which go-pfcp
+// does not define.
+const causeAllDynamicAddressesAreOccupied uint8 = 79
+
+// refusalCause is the cause a refused session message is answered with: "Rule
+// creation/modification Failure" for a URR this UPF cannot store and apply as provisioned,
+// or a PDR its datapath cannot program (clauses 6.3.2.3 and 6.3.3.3), "Service not
+// supported" for a query for usage reports (clause 8.2.1), "All dynamic addresses are
+// occupied" when the UE IP pool of the Network Instance is exhausted (clause 8.2.1),
+// "Invalid Forwarding Policy" for a missing FAR on update, "Mandatory IE incorrect" for
+// a malformed mandatory IE, "Request rejected" otherwise.
+func refusalCause(err error) uint8 {
+	var (
+		urr            *urrNotActedOn
+		unprogrammable *pdrNotProgrammable
+	)
+
+	switch {
+	case errors.As(err, &urr), errors.As(err, &unprogrammable):
+		return ie.CauseRuleCreationModificationFailure
+	case errors.Is(err, errQueryNotSupported):
+		return ie.CauseServiceNotSupported
+	case errors.Is(err, errPoolExhausted):
+		return causeAllDynamicAddressesAreOccupied
+	case errors.Is(err, errInvalidForwardingPolicy):
+		return ie.CauseInvalidForwardingPolicy
+	case errors.Is(err, errMandatoryIEIncorrect):
+		return ie.CauseMandatoryIEIncorrect
+	default:
+		return ie.CauseRequestRejected
+	}
+}
+
+// failedRuleID names the rule a refusal with "Rule creation/modification Failure" failed
+// on, which the response then carries (Tables 7.5.3.1-1 and 7.5.5.1-1); nil for any other
+// refusal.
+func failedRuleID(err error) *ie.IE {
+	var urr *urrNotActedOn
+	if errors.As(err, &urr) {
+		return ie.NewFailedRuleID(ie.RuleIDTypeURR, urr.urrID)
+	}
+
+	var unprogrammable *pdrNotProgrammable
+	if errors.As(err, &unprogrammable) {
+		return ie.NewFailedRuleID(ie.RuleIDTypePDR, uint32(unprogrammable.pdrID))
 	}
 
 	return nil

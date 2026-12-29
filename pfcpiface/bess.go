@@ -6,21 +6,21 @@ package pfcpiface
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"flag"
+	"fmt"
 	"math"
 	"net"
-	"strconv"
+	"sync"
 	"time"
-
-	"google.golang.org/grpc/connectivity"
-
-	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/omec-project/upf-epc/logger"
 	pb "github.com/omec-project/upf-epc/pfcpiface/bess_pb"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/wmnsk/go-pfcp/ie"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -54,6 +54,11 @@ const (
 	GB = 1000000000
 )
 
+// notifyRedialInterval is how long to wait before reconnecting to the
+// datapath's notification socket after a dial or read failure. It is a variable
+// so that tests can shorten it.
+var notifyRedialInterval = 2 * time.Second
+
 const (
 	// Internal gates for QER.
 	qerGateMeter      uint64 = 0
@@ -67,6 +72,16 @@ const (
 	sliceMeterGateUnmeter uint64 = 6
 )
 
+const (
+	// SOnarQube define constants.
+	errGRPCCallFailed    = "unable to make GRPC calls"
+	errMarshalRule       = "error marshalling the rule"
+	errMarshalRequest    = "error marshalling request"
+	errReadFailed        = "read failed:"
+	errInvalidMethodName = "invalid method name:"
+	errMarshalRuleVbl    = "error marshalling the rule %v: %v"
+)
+
 var intEnc = func(u uint64) *pb.FieldData {
 	return &pb.FieldData{Encoding: &pb.FieldData_ValueInt{ValueInt: u}}
 }
@@ -75,13 +90,86 @@ var bessIP = flag.String("bess", "localhost:10514", "BESS IP/port combo")
 
 var enableGtpuPathMonitoring = false
 
+// The collectors find these by type assertion, so a bess that stopped
+// implementing one would silently report no metrics instead of failing to build.
+var (
+	_ upfMetricsReader   = (*bess)(nil)
+	_ sessionStatsReader = (*bess)(nil)
+)
+
 type bess struct {
-	client           pb.BESSControlClient
-	conn             *grpc.ClientConn
-	endMarkerSocket  net.Conn
-	notifyBessSocket net.Conn
-	endMarkerChan    chan []byte
-	qciQosMap        map[uint8]*QosConfigVal
+	client        pb.BESSControlClient
+	conn          *grpc.ClientConn
+	notifyStop    chan struct{}
+	notifyMu      sync.Mutex
+	notifyConn    net.Conn
+	endMarkerStop chan struct{}
+	endMarkerDone chan struct{}
+	endMarkerChan chan []byte
+	endMarkerDial dialFunc // nil means a net.Dialer; set by tests
+	qciQosMap     map[uint8]*QosConfigVal
+
+	// The gNB address each FAR registered with gtpuPathMonitoring. The module counts
+	// registrations per address, so a FAR must register once while it points at an
+	// address and unregister that same address, however many times it is updated.
+	pathMonitoringMu   sync.Mutex
+	pathMonitoringGnbs map[pathMonitoringKey]uint32
+
+	// gtppsc says the GTP-U encapsulation adds the PDU Session Container extension
+	// header, which the downlink flow-measure module counts.
+	gtppsc bool
+
+	// Held for a whole ReadUsage: its flip of the flow-measure leader and its reads of the
+	// side that flip retired. Prometheus can run two scrapes at once, and a second flip in
+	// between would turn the retired side back into the one traffic is writing.
+	sessionStatsMu sync.Mutex
+}
+
+// pathMonitoringKey names a FAR: FAR IDs are unique within a session, F-SEIDs on the UPF.
+type pathMonitoringKey struct {
+	fseID uint64
+	farID uint32
+}
+
+// movePathMonitoring records that the FAR now points at gnb (0 for none: a FAR with no
+// tunnel) and returns the address to unregister and the one to register,
+// 0 meaning nothing to send.
+func (b *bess) movePathMonitoring(key pathMonitoringKey, gnb uint32) (unregister, register uint32) {
+	b.pathMonitoringMu.Lock()
+	defer b.pathMonitoringMu.Unlock()
+
+	old := b.pathMonitoringGnbs[key]
+	if old == gnb {
+		return 0, 0
+	}
+
+	if gnb == 0 {
+		delete(b.pathMonitoringGnbs, key)
+	} else {
+		if b.pathMonitoringGnbs == nil {
+			b.pathMonitoringGnbs = make(map[pathMonitoringKey]uint32)
+		}
+
+		b.pathMonitoringGnbs[key] = gnb
+	}
+
+	return old, gnb
+}
+
+func (b *bess) sendPathMonitoring(ctx context.Context, method upfMsgType, gnb uint32) {
+	if gnb == 0 {
+		return
+	}
+
+	g := &pb.GtpuPathMonitoringCommandAddDeleteArg{GnbIp: gnb}
+
+	arg, err := anypb.New(g)
+	if err != nil {
+		logger.BessLog.Infoln("error marshalling data", g, err)
+		return
+	}
+
+	b.processGtpuPathMonitoring(ctx, arg, method)
 }
 
 func (b *bess) IsConnected(accessIP *net.IP) bool {
@@ -110,21 +198,50 @@ func (b *bess) AddSliceInfo(sliceInfo *SliceInfo) error {
 	ctx, cancel := context.WithTimeout(context.Background(), Timeout)
 	defer cancel()
 
-	done := make(chan bool)
+	done := make(chan rpcOutcome, 1)
 
 	b.addSliceMeter(ctx, done, sliceMeterConfig)
 
-	rc := b.GRPCJoin(1, Timeout, done)
+	completed, succeeded, _ := b.GRPCJoin(1, Timeout, done)
 
-	if !rc {
-		logger.BessLog.Errorln("unable to make GRPC calls")
+	if !completed || !succeeded {
+		logger.BessLog.Errorln(errGRPCCallFailed)
+	}
+
+	// Reject only a batch that completed and reported a failure: a timeout leaves an
+	// unknown state and has never been reported here. Without this the handler that
+	// serves the slice configuration was told the meter had been applied whatever the
+	// datapath answered, which is the same defect this change fixes one layer down.
+	if completed && !succeeded {
+		return ErrOperationFailedWithReason("slice meter", "the datapath refused the meter")
 	}
 
 	return nil
 }
 
+// SendMsgToUPF programs a session's rules as one batch and reports the PFCP cause the
+// batch earned: rejected when the batch completed and any rule in it reported a failure,
+// accepted otherwise. The callers use the cause to decide whether the session exists.
+//
+// A batch that did not complete within Timeout is answered as accepted, which is not a
+// claim that its rules were programmed: nothing here knows what a timed-out batch left in
+// the datapath, and answering it as rejected would have the caller forget a session whose
+// rules may still be installed. That case is unchanged from before this cause existed.
 func (b *bess) SendMsgToUPF(
-	method upfMsgType, rules PacketForwardingRules, updated PacketForwardingRules) uint8 {
+	method upfMsgType, rules PacketForwardingRules, updated PacketForwardingRules,
+) uint8 {
+	cause, _ := b.SendMsgToUPFWithCompletion(method, rules, updated)
+
+	return cause
+}
+
+// SendMsgToUPFWithCompletion programs the batch exactly as SendMsgToUPF does, and also
+// reports whether it finished: every command reported within Timeout, and every one was
+// answered by the datapath rather than lost to a failed RPC. The cause is the same one
+// SendMsgToUPF returns; finished is what that cause cannot say.
+func (b *bess) SendMsgToUPFWithCompletion(
+	method upfMsgType, rules PacketForwardingRules, updated PacketForwardingRules,
+) (uint8, bool) {
 	// create context
 	cause := ie.CauseRequestAccepted
 
@@ -140,13 +257,13 @@ func (b *bess) SendMsgToUPF(
 
 	calls := len(pdrs) + len(fars) + len(qers)
 	if calls == 0 {
-		return cause
+		return cause, true
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), Timeout)
 	defer cancel()
 
-	done := make(chan bool)
+	done := make(chan rpcOutcome, calls)
 
 	for _, pdr := range pdrs {
 		logger.BessLog.Debugln(method, pdr)
@@ -187,16 +304,39 @@ func (b *bess) SendMsgToUPF(
 		}
 	}
 
-	rc := b.GRPCJoin(calls, Timeout, done)
-	if !rc {
-		logger.BessLog.Errorln("unable to make GRPC calls")
+	completed, succeeded, confirmed := b.GRPCJoin(calls, Timeout, done)
+	if !completed || !succeeded || !confirmed {
+		logger.BessLog.Errorln(errGRPCCallFailed)
 	}
 
-	return cause
+	// Reject only a batch that completed and reported a failure. A batch that timed out
+	// has an unknown subset of its rules programmed and still in flight, so answering it
+	// as rejected would have the caller forget a session the datapath may still be
+	// forwarding for -- which is worse than the accepted answer it gets today.
+	if completed && !succeeded {
+		cause = ie.CauseRequestRejected
+	}
+
+	// Finished is the stronger claim: every command was answered. A batch that joined in
+	// time can still hold a command whose RPC failed -- the context expiring first is the
+	// common case -- and what the datapath did with that one is as unknown as with a
+	// command that never reported.
+	return cause, completed && confirmed
 }
 
 func (b *bess) Exit() {
 	logger.BessLog.Infoln("exit function Bess")
+
+	if b.notifyStop != nil {
+		close(b.notifyStop)
+		// Closing the channel alone cannot end a read that is already blocked, so
+		// close the socket too: without this the listener stays parked until the
+		// datapath happens to disconnect.
+		b.closeNotifyConn()
+	}
+
+	b.stopEndMarkerSender()
+
 	b.conn.Close()
 }
 
@@ -207,7 +347,7 @@ func (b *bess) measureUpf(ifName string, f *pb.MeasureCommandGetSummaryArg) *pb.
 
 	arg, err := anypb.New(f)
 	if err != nil {
-		logger.BessLog.Errorln("error marshalling the rule", f, err)
+		logger.BessLog.Errorln(errMarshalRule, f, err)
 		return nil
 	}
 
@@ -386,13 +526,13 @@ func (b *bess) SummaryGtpuLatency(uc *upfCollector, ch chan<- prometheus.Metric)
 	}
 }
 
-func (b *bess) flipFlowMeasurementBufferFlag(ctx context.Context, module string) (flip pb.FlowMeasureFlipResponse, err error) {
+func (b *bess) flipFlowMeasurementBufferFlag(ctx context.Context, module string) (*pb.FlowMeasureFlipResponse, error) {
 	req := &pb.FlowMeasureCommandFlipArg{}
 
 	arg, err := anypb.New(req)
 	if err != nil {
-		logger.BessLog.Errorln("error marshalling request", req, err)
-		return
+		logger.BessLog.Errorln(errMarshalRequest, req, err)
+		return nil, err
 	}
 
 	resp, err := b.client.ModuleCommand(
@@ -402,28 +542,29 @@ func (b *bess) flipFlowMeasurementBufferFlag(ctx context.Context, module string)
 			Arg:  arg,
 		},
 	)
-
 	if err != nil {
-		logger.BessLog.Errorln(module, "read failed:", err)
-		return
+		logger.BessLog.Errorln(module, errReadFailed, err)
+		return nil, err
 	}
 
 	if resp.GetError() != nil {
 		logger.BessLog.Errorln(module, "error reading flow stats:", resp.GetError().Errmsg)
-		return
+		return nil, fmt.Errorf("%s: %s", module, resp.GetError().Errmsg)
 	}
 
-	if err = resp.Data.UnmarshalTo(&flip); err != nil {
+	flip := &pb.FlowMeasureFlipResponse{}
+
+	if err = resp.Data.UnmarshalTo(flip); err != nil {
 		logger.BessLog.Errorln(err)
-		return
+		return nil, err
 	}
 
-	return
+	return flip, nil
 }
 
 func (b *bess) readFlowMeasurement(
 	ctx context.Context, module string, flagToRead uint64, isClear bool, q []float64,
-) (stats pb.FlowMeasureReadResponse, err error) {
+) (*pb.FlowMeasureReadResponse, error) {
 	req := &pb.FlowMeasureCommandReadArg{
 		Clear:              isClear,
 		LatencyPercentiles: q,
@@ -433,8 +574,8 @@ func (b *bess) readFlowMeasurement(
 
 	arg, err := anypb.New(req)
 	if err != nil {
-		logger.BessLog.Errorln("error marshalling request", req, err)
-		return
+		logger.BessLog.Errorln(errMarshalRequest, req, err)
+		return nil, fmt.Errorf("%s: %w", module, err)
 	}
 
 	resp, err := b.client.ModuleCommand(
@@ -444,34 +585,36 @@ func (b *bess) readFlowMeasurement(
 			Arg:  arg,
 		},
 	)
-
 	if err != nil {
-		logger.BessLog.Errorln(module, "read failed:", err)
-		return
+		logger.BessLog.Errorln(module, errReadFailed, err)
+		return nil, fmt.Errorf("%s: %w", module, err)
 	}
 
 	if resp.GetError() != nil {
 		logger.BessLog.Errorln(module, "error reading flow stats:", resp.GetError().Errmsg)
-		return
+		return nil, fmt.Errorf("%s: %s", module, resp.GetError().Errmsg)
 	}
 
-	if err = resp.Data.UnmarshalTo(&stats); err != nil {
+	stats := &pb.FlowMeasureReadResponse{}
+
+	if err = resp.Data.UnmarshalTo(stats); err != nil {
 		logger.BessLog.Errorln(err, resp)
-		return
+		return nil, fmt.Errorf("%s: %w", module, err)
 	}
 
-	return
+	return stats, nil
 }
 
 func (b *bess) readGtpuPathMonitoringStats(
-	module string, isClear bool) *pb.GtpuPathMonitoringCommandReadResponse {
+	module string, isClear bool,
+) *pb.GtpuPathMonitoringCommandReadResponse {
 	req := &pb.GtpuPathMonitoringCommandReadArg{
 		Clear: isClear,
 	}
 
 	arg, err := anypb.New(req)
 	if err != nil {
-		logger.BessLog.Errorln("error marshalling request", req, err)
+		logger.BessLog.Errorln(errMarshalRequest, req, err)
 		return nil
 	}
 
@@ -484,9 +627,8 @@ func (b *bess) readGtpuPathMonitoringStats(
 			Arg:  arg,
 		},
 	)
-
 	if err != nil {
-		logger.BessLog.Errorln(module, "read failed:", err)
+		logger.BessLog.Errorln(module, errReadFailed, err)
 		return nil
 	}
 
@@ -497,7 +639,6 @@ func (b *bess) readGtpuPathMonitoringStats(
 
 	var res pb.GtpuPathMonitoringCommandReadResponse
 	err = resp.Data.UnmarshalTo(&res)
-
 	if err != nil {
 		logger.BessLog.Errorln(err, resp)
 		return nil
@@ -506,187 +647,232 @@ func (b *bess) readGtpuPathMonitoringStats(
 	return &res
 }
 
-func (b *bess) SessionStats(pc *PfcpNodeCollector, ch chan<- prometheus.Metric) (err error) {
+func (b *bess) SessionStats(pc *PfcpNodeCollector, ch chan<- prometheus.Metric) error {
 	// Clearing table data with large tables is slow, let's wait for a little longer since this is
 	// non-blocking for the dataplane anyway.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
+
+	counts, err := b.ReadUsage(ctx)
+
+	emitSessionStats(pc, ch, counts)
+
+	return err
+}
+
+// Header sizes the post-QoS flow-measure modules count (conf/up4.bess,
+// bess/core/modules/gtpu_encap.cc).
+const (
+	ethernetHeaderLen = 14
+	// gtpuEncapLen is the outer IPv4, UDP and GTP-U headers GtpuEncap adds, and
+	// gtpuPSCLen the sequence-number extension and PDU Session Container it adds with
+	// gtppsc.
+	gtpuEncapLen = 20 + 8 + 8
+	gtpuPSCLen   = 4 + 4
+)
+
+// frameOverhead is what the post-QoS modules count besides the user's packet. They count
+// whole frames, Ethernet header included. The uplink module sits after GtpuDecap, so
+// that is all it adds; the downlink one sits after GtpuEncap, and counts the tunnel's
+// headers too.
+func (b *bess) frameOverhead() frameOverhead {
+	downlink := uint64(ethernetHeaderLen + gtpuEncapLen)
+	if b.gtppsc {
+		downlink += gtpuPSCLen
+	}
+
+	return frameOverhead{uplink: ethernetHeaderLen, downlink: downlink}
+}
+
+// ReadUsage flips the flow-measure leader, then reads and clears the side the flip retired
+// from all three modules. A module that was read has been cleared, so its counts exist
+// nowhere else: a failed read of one module does not discard the others, which are
+// returned alongside the error.
+func (b *bess) ReadUsage(ctx context.Context) (flowMeasureCounts, error) {
+	b.sessionStatsMu.Lock()
+	defer b.sessionStatsMu.Unlock()
+
 	// Flips the buffer flag, automatically waits for in-flight packets to drain.
 	flip, err := b.flipFlowMeasurementBufferFlag(ctx, PreQosFlowMeasure)
 	if err != nil {
-		logger.BessLog.Errorln(PreQosFlowMeasure, "read failed:", err)
-		return
+		logger.BessLog.Errorln(PreQosFlowMeasure, errReadFailed, err)
+		return flowMeasureCounts{}, err
 	}
 
-	q := []float64{50, 90, 99}
+	q := sessionStatsQuantiles
 
-	// Read stats from the now inactive side, and clear if needed.
-	qosStatsInResp, err := b.readFlowMeasurement(ctx, PreQosFlowMeasure, flip.OldFlag, true, q)
-	if err != nil {
-		logger.BessLog.Errorln(PreQosFlowMeasure, "read failed:", err)
-		return
+	// Read stats from the now inactive side, and clear them. Read every module even if one
+	// fails: returning early would drop the counts of the modules already read and cleared,
+	// and leave the ones after it unread, so their bytes would surface in a later read.
+	preQos, preErr := b.readFlowMeasurement(ctx, PreQosFlowMeasure, flip.OldFlag, true, q)
+	postDL, dlErr := b.readFlowMeasurement(ctx, PostDlQosFlowMeasure, flip.OldFlag, true, q)
+	postUL, ulErr := b.readFlowMeasurement(ctx, PostUlQosFlowMeasure, flip.OldFlag, true, q)
+
+	counts := flowMeasureCounts{
+		preQos:  newFlowMeasureTable(preQos),
+		postUL:  newFlowMeasureTable(postUL),
+		postDL:  newFlowMeasureTable(postDL),
+		framing: b.frameOverhead(),
 	}
 
-	postDlQosStatsResp, err := b.readFlowMeasurement(ctx, PostDlQosFlowMeasure, flip.OldFlag, true, q)
-	if err != nil {
-		logger.BessLog.Errorln(PostDlQosFlowMeasure, "read failed:", err)
-		return
-	}
+	return counts, errors.Join(preErr, dlErr, ulErr)
+}
 
-	postUlQosStatsResp, err := b.readFlowMeasurement(ctx, PostUlQosFlowMeasure, flip.OldFlag, true, q)
-	if err != nil {
-		logger.BessLog.Errorln(PostUlQosFlowMeasure, "read failed:", err)
-		return
-	}
-
-	// TODO: pick first connection for now
-	var con *PFCPConn
-
-	pc.node.pConns.Range(func(key, value interface{}) bool {
-		pConn, ok := value.(*PFCPConn)
+func resolveUEIP(
+	con *PFCPConn,
+	pre *pb.FlowMeasureReadResponse_Statistic,
+	ueIpString string,
+) (string, bool) {
+	if con != nil {
+		session, ok := con.store.GetSession(pre.Fseid)
 		if !ok {
-			return false
+			logger.BessLog.Errorln("invalid or unknown FSEID", pre.Fseid)
+			return ueIpString, false
 		}
 
-		con = pConn
-		return false
-	})
-
-	if con == nil {
-		logger.BessLog.Warnln("no active PFCP connection, UE IP lookup disabled")
-	}
-
-	// Prepare session stats.
-	createStats := func(preResp, postResp *pb.FlowMeasureReadResponse, direction string) {
-		for i := 0; i < len(postResp.Statistics); i++ {
-			var pre *pb.FlowMeasureReadResponse_Statistic
-
-			post := postResp.Statistics[i]
-			// Find preQos values.
-			for _, v := range preResp.Statistics {
-				if post.Pdr == v.Pdr && post.Fseid == v.Fseid {
-					pre = v
-					break
-				}
+		// Try to find the N6 uplink PDR with the UE IP.
+		for _, p := range session.pdrs {
+			if p.IsUplink() && p.ueAddress > 0 {
+				ueIpString = int2ip(p.ueAddress).String()
+				logger.BessLog.Debugln(p.fseID, " -> ", ueIpString)
+				break
 			}
-
-			if pre == nil {
-				logger.BessLog.Infof("found no pre QoS statistics for PDR %v FSEID %v", post.Pdr, post.Fseid)
-				continue
-			}
-
-			fseidString := strconv.FormatUint(pre.Fseid, 10)
-			pdrString := strconv.FormatUint(pre.Pdr, 10)
-			ueIpString := "unknown"
-
-			if con != nil {
-				session, ok := con.store.GetSession(pre.Fseid)
-				if !ok {
-					logger.BessLog.Errorln("invalid or unknown FSEID", pre.Fseid)
-					continue
-				}
-
-				// Try to find the N6 uplink PDR with the UE IP.
-				for _, p := range session.pdrs {
-					if p.IsUplink() && p.ueAddress > 0 {
-						ueIpString = int2ip(p.ueAddress).String()
-						logger.BessLog.Debugln(p.fseID, " -> ", ueIpString)
-
-						break
-					}
-				}
-			}
-
-			ch <- prometheus.MustNewConstMetric(
-				pc.sessionTxPackets,
-				prometheus.GaugeValue,
-				float64(post.TotalPackets),
-				fseidString,
-				pdrString,
-				ueIpString,
-			)
-			ch <- prometheus.MustNewConstMetric(
-				pc.ueTrafficBytes,       // New descriptor
-				prometheus.CounterValue, // Counter type
-				float64(post.TotalBytes),
-				ueIpString, // Label: ue_ip
-				direction,  // Label: direction
-			)
-			ch <- prometheus.MustNewConstMetric(
-				pc.sessionRxPackets,
-				prometheus.GaugeValue,
-				float64(pre.TotalPackets),
-				fseidString,
-				pdrString,
-				ueIpString,
-			)
-			ch <- prometheus.MustNewConstMetric(
-				pc.sessionTxBytes,
-				prometheus.GaugeValue,
-				float64(post.TotalBytes),
-				fseidString,
-				pdrString,
-				ueIpString,
-			)
-			ch <- prometheus.MustNewConstSummary(
-				pc.sessionLatency,
-				post.TotalPackets,
-				0,
-				map[float64]float64{
-					q[0]: float64(post.Latency.PercentileValuesNs[0]),
-					q[1]: float64(post.Latency.PercentileValuesNs[1]),
-					q[2]: float64(post.Latency.PercentileValuesNs[2]),
-				},
-				fseidString,
-				pdrString,
-				ueIpString,
-			)
-			ch <- prometheus.MustNewConstSummary(
-				pc.sessionJitter,
-				post.TotalPackets,
-				0,
-				map[float64]float64{
-					q[0]: float64(post.Jitter.PercentileValuesNs[0]),
-					q[1]: float64(post.Jitter.PercentileValuesNs[1]),
-					q[2]: float64(post.Jitter.PercentileValuesNs[2]),
-				},
-				fseidString,
-				pdrString,
-				ueIpString,
-			)
 		}
 	}
-
-	createStats(&qosStatsInResp, &postUlQosStatsResp, "uplink")
-	createStats(&qosStatsInResp, &postDlQosStatsResp, "downlink")
-
-	return
+	return ueIpString, true
 }
 
-func (b *bess) endMarkerSendLoop(endMarkerChan chan []byte) {
-	for outPacket := range endMarkerChan {
-		_, err := b.endMarkerSocket.Write(outPacket)
-		if err != nil {
-			logger.BessLog.Errorln("end marker write failed")
-		}
-	}
-}
-
-func (b *bess) notifyListen(reportNotifyChan chan<- uint64) {
+// notifyListen owns the connection to the datapath's control-plane notification
+// socket for the life of the process. Every downlink-data notification for a
+// buffering session arrives here, so losing this loop means no Session Report
+// reaches the SMF, no paging is triggered, and an idle UE becomes unreachable.
+//
+// It used to return on the first read error -- no log line, no reconnect -- so a
+// single transient failure disabled mobile-terminated reachability until the pod
+// was restarted, and nothing said so: the datapath kept writing notifications
+// into a socket with no reader, reporting successful transmits.
+func (b *bess) notifyListen(reportNotifyChan chan<- uint64, notifySockAddr string) {
+	// The rate limiter outlives reconnects on purpose: reconnecting is not a
+	// reason to re-notify for a session reported moments ago.
 	notifier := NewDownlinkDataNotifier(reportNotifyChan, 20*time.Second)
 
-	for {
-		buf := make([]byte, 512)
+	logger.BessLog.Infoln("downlink data notification listener started, socket:", notifySockAddr)
 
-		_, err := b.notifyBessSocket.Read(buf)
+	for {
+		select {
+		case <-b.notifyStop:
+			logger.BessLog.Infoln("downlink data notification listener stopped")
+			return
+		default:
+		}
+
+		var d net.Dialer
+
+		conn, err := d.DialContext(context.Background(), "unixpacket", notifySockAddr)
 		if err != nil {
+			logger.BessLog.Errorf("dial %v failed, retrying in %v: %v", notifySockAddr, notifyRedialInterval, err)
+			b.waitBeforeRedial()
+
+			continue
+		}
+
+		// Exit may have run while this dial was in flight, and it can only close a
+		// connection it can see. Registering and checking for shutdown have to happen
+		// together, or the two orders differ: with the check first, Exit can look at an
+		// empty slot and close nothing, and this goroutine then registers a connection
+		// nobody will ever close and parks on a read nobody will interrupt.
+		if !b.adoptNotifyConn(conn) {
+			conn.Close()
+			logger.BessLog.Infoln("downlink data notification listener stopped")
+
 			return
 		}
 
-		d := buf[0:8]
-		fseid := binary.LittleEndian.Uint64(d)
+		logger.BessLog.Infoln("connected to downlink data notification socket:", notifySockAddr)
+		b.readNotifications(conn, notifier)
+		b.closeNotifyConn()
+
+		b.waitBeforeRedial()
+	}
+}
+
+// readNotifications consumes notifications until the connection fails, and
+// reports why it stopped -- silence here is indistinguishable from an idle
+// network, which is what made this failure invisible.
+func (b *bess) readNotifications(conn net.Conn, notifier *downlinkDataNotifier) {
+	for {
+		buf := make([]byte, 512)
+
+		n, err := conn.Read(buf)
+		if err != nil {
+			if b.stopping() {
+				return
+			}
+
+			logger.BessLog.Errorln("downlink data notification socket read failed, reconnecting:", err)
+
+			return
+		}
+
+		if n < 8 {
+			logger.BessLog.Warnln("short downlink data notification, want at least 8 bytes, got:", n)
+			continue
+		}
+
+		fseid := binary.LittleEndian.Uint64(buf[0:8])
 
 		notifier.Notify(fseid)
+	}
+}
+
+// adoptNotifyConn registers conn as the live notification connection and reports whether
+// it was adopted. It refuses once shutdown has begun.
+//
+// The stop check belongs inside notifyMu, which closeNotifyConn also takes, because Exit
+// closes notifyStop before taking that lock. That ordering leaves exactly two possible
+// interleavings and both are safe: adopt runs first and Exit finds the connection to
+// close, or Exit runs first and adopt sees the closed channel and refuses. Checking the
+// channel outside the lock admits a third, where neither closes the connection.
+func (b *bess) adoptNotifyConn(conn net.Conn) bool {
+	b.notifyMu.Lock()
+	defer b.notifyMu.Unlock()
+
+	if b.stopping() {
+		return false
+	}
+
+	b.notifyConn = conn
+
+	return true
+}
+
+// closeNotifyConn closes the live notification connection if there is one. It is
+// safe to call from the listener and from Exit concurrently, and twice.
+func (b *bess) closeNotifyConn() {
+	b.notifyMu.Lock()
+	defer b.notifyMu.Unlock()
+
+	if b.notifyConn == nil {
+		return
+	}
+
+	b.notifyConn.Close()
+	b.notifyConn = nil
+}
+
+func (b *bess) stopping() bool {
+	select {
+	case <-b.notifyStop:
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *bess) waitBeforeRedial() {
+	select {
+	case <-b.notifyStop:
+	case <-time.After(notifyRedialInterval):
 	}
 }
 
@@ -728,21 +914,25 @@ func (b *bess) clearState() {
 
 	anyWildcardClear, err := anypb.New(clearWildcardCmd)
 	if err != nil {
-		logger.BessLog.Errorf("error marshalling the rule %v: %v", clearWildcardCmd, err)
+		logger.BessLog.Errorf(errMarshalRuleVbl, clearWildcardCmd, err)
 		return
 	}
 
-	b.processPDR(ctx, anyWildcardClear, upfMsgTypeClear)
+	if err = b.processPDR(ctx, anyWildcardClear, upfMsgTypeClear); err != nil {
+		logger.BessLog.Errorln("failed to clear pdrLookup:", err)
+	}
 
 	clearExactCmd := &pb.ExactMatchCommandClearArg{}
 
 	anyExactClear, err := anypb.New(clearExactCmd)
 	if err != nil {
-		logger.BessLog.Errorf("error marshalling the rule %v: %v", anyExactClear, err)
+		logger.BessLog.Errorf(errMarshalRuleVbl, anyExactClear, err)
 		return
 	}
 
-	b.processFAR(ctx, anyExactClear, upfMsgTypeClear)
+	if err = b.processFAR(ctx, anyExactClear, upfMsgTypeClear); err != nil {
+		logger.BessLog.Errorln("failed to clear farLookup:", err)
+	}
 
 	clearGtpuPathMonitoringCmd := &pb.GtpuPathMonitoringCommandClearArg{}
 
@@ -750,18 +940,22 @@ func (b *bess) clearState() {
 		var anyGtpuPathMonitoringClear *anypb.Any
 		anyGtpuPathMonitoringClear, err = anypb.New(clearGtpuPathMonitoringCmd)
 		if err != nil {
-			logger.BessLog.Errorf("error marshalling the rule %v: %v", anyGtpuPathMonitoringClear, err)
+			logger.BessLog.Errorf(errMarshalRuleVbl, anyGtpuPathMonitoringClear, err)
 			return
 		}
 
 		b.processGtpuPathMonitoring(ctx, anyGtpuPathMonitoringClear, upfMsgTypeClear)
 	}
 
+	b.pathMonitoringMu.Lock()
+	b.pathMonitoringGnbs = nil
+	b.pathMonitoringMu.Unlock()
+
 	clearQoSCmd := &pb.QosCommandClearArg{}
 	var anyQoSClear *anypb.Any
 	anyQoSClear, err = anypb.New(clearQoSCmd)
 	if err != nil {
-		logger.BessLog.Errorf("error marshalling the rule %v: %v", anyQoSClear, err)
+		logger.BessLog.Errorf(errMarshalRuleVbl, anyQoSClear, err)
 		return
 	}
 
@@ -776,12 +970,13 @@ func (b *bess) clearState() {
 
 // setUpfInfo is only called at pfcp-agent's startup
 // it clears all the state in BESS
-func (b *bess) SetUpfInfo(u *upf, conf *Conf) {
+func (b *bess) SetUpfInfo(u *upf, conf *Conf) error {
 	var err error
 
 	logger.BessLog.Errorln("SetUpfInfo bess")
 
 	b.readQciQosMap(conf)
+	b.gtppsc = conf.GtpPsc
 	// get bess grpc client
 	logger.BessLog.Errorln("bessIP", *bessIP)
 
@@ -789,12 +984,23 @@ func (b *bess) SetUpfInfo(u *upf, conf *Conf) {
 
 	b.conn, err = grpc.NewClient(*bessIP, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		logger.BessLog.Fatalln("did not connect:", err)
+		return fmt.Errorf("creating the BESS gRPC client for %s: %w", *bessIP, err)
 	}
 
 	b.client = pb.NewBESSControlClient(b.conn)
 
-	b.clearState()
+	// Before clearState, which clears gtpuPathMonitoring only when this is set: a
+	// pfcp-agent that restarted while bessd kept running would otherwise leave the
+	// module monitoring the gNBs of sessions it has just cleared.
+	if conf.EnableGtpuPathMonitoring {
+		enableGtpuPathMonitoring = true
+	}
+
+	// Skip clearing state when in `simulate delete` mode, so previously
+	// created rules remain in BESS and can be individually deleted.
+	if !simulate.delete() {
+		b.clearState()
+	}
 
 	if conf.EnableNotifyBess {
 		notifySockAddr := conf.NotifySockAddr
@@ -802,13 +1008,13 @@ func (b *bess) SetUpfInfo(u *upf, conf *Conf) {
 			notifySockAddr = SockAddr
 		}
 
-		b.notifyBessSocket, err = net.Dial("unixpacket", notifySockAddr)
-		if err != nil {
-			logger.BessLog.Errorln("dial error:", err)
-			return
-		}
+		// The listener dials for itself and keeps redialing. Dialing here instead
+		// meant a datapath that was not yet accepting connections cost this
+		// process its notification path permanently, and took the end-marker
+		// setup below down with it by returning early.
+		b.notifyStop = make(chan struct{})
 
-		go b.notifyListen(u.reportNotifyChan)
+		go b.notifyListen(u.reportNotifyChan, notifySockAddr)
 	}
 
 	if conf.EnableEndMarker {
@@ -817,44 +1023,196 @@ func (b *bess) SetUpfInfo(u *upf, conf *Conf) {
 			pfcpCommAddr = PfcpAddr
 		}
 
-		b.endMarkerSocket, err = net.Dial("unixpacket", pfcpCommAddr)
-		if err != nil {
-			logger.BessLog.Errorln("dial error:", err)
-			return
-		}
-
-		logger.BessLog.Infoln("Starting end marker loop")
-
-		go b.endMarkerSendLoop(b.endMarkerChan)
+		// As with the notification listener above, the sender dials for itself
+		// and keeps redialing, so nothing here waits for the socket.
+		//
+		// A sender from an earlier call is stopped first; otherwise it would
+		// outlive the stop channel Exit closes.
+		b.stopEndMarkerSender()
+		b.startEndMarkerSender(pfcpCommAddr)
 	}
 
+	b.setupSliceMeter(conf)
+
+	return nil
+}
+
+func (b *bess) startEndMarkerSender(addr string) {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	link := newEndMarkerLink(addr, b.endMarkerDial, b.endMarkerChan, stop)
+
+	b.endMarkerStop = stop
+	b.endMarkerDone = done
+
+	go func() {
+		defer close(done)
+
+		link.run()
+	}()
+}
+
+// stopEndMarkerSender stops the End Marker sender, if one is running, and waits
+// for it to return. It is safe to call more than once.
+func (b *bess) stopEndMarkerSender() {
+	if b.endMarkerStop == nil {
+		return
+	}
+
+	close(b.endMarkerStop)
+	<-b.endMarkerDone
+
+	b.endMarkerStop = nil
+	b.endMarkerDone = nil
+}
+
+func (b *bess) setupSliceMeter(conf *Conf) {
 	if (conf.SliceMeterConfig.N6RateBps > 0) ||
 		(conf.SliceMeterConfig.N3RateBps > 0) {
 		ctx, cancel := context.WithTimeout(context.Background(), Timeout)
 		defer cancel()
 
-		done := make(chan bool)
+		done := make(chan rpcOutcome, 1)
 
 		b.addSliceMeter(ctx, done, conf.SliceMeterConfig)
 
-		rc := b.GRPCJoin(1, Timeout, done)
-		if !rc {
-			logger.BessLog.Errorln("unable to make GRPC calls")
+		completed, succeeded, _ := b.GRPCJoin(1, Timeout, done)
+		if !completed || !succeeded {
+			logger.BessLog.Errorln(errGRPCCallFailed)
 		}
-	}
-
-	if conf.EnableGtpuPathMonitoring {
-		enableGtpuPathMonitoring = true
 	}
 }
 
-func (b *bess) processPDR(ctx context.Context, arg *anypb.Any, method upfMsgType) {
-	if method != upfMsgTypeAdd && method != upfMsgTypeDel && method != upfMsgTypeClear {
-		logger.BessLog.Infoln("invalid method name:", method)
-		return
+// errnoNoEntry is ENOENT in a module's answer. ExactMatch reports it for a rule it does
+// not hold and WildcardMatch for a mask it has no rule under -- and bessctl reports it
+// for a module that is not in the graph at all, which is why the exception below is
+// confined to deletes: every add still reports it as the refusal it is.
+const errnoNoEntry = 2
+
+// errDatapathRefused marks the one outcome that must stop a worker reporting its rule as
+// programmed: the module considered the request over a healthy RPC and declined it.
+//
+// **A failed RPC is a different thing and is deliberately not marked.** It says nothing
+// about what the datapath did, and SendMsgToUPF answers a batch that did not complete as
+// accepted precisely so an uncertain result does not have the caller tear down a session
+// the datapath may still be holding -- a rule reported as refused reaches the opposite
+// answer. It is also the common shape rather than a corner: the context these calls carry
+// is created before GRPCJoin's timer starts, so a slow datapath expires the context first
+// and every worker sees DeadlineExceeded while the join itself never times out. The
+// process* functions still return such errors, because their callers log them, and the
+// workers flag them rpcUncertain -- even when a later command is refused -- so that
+// SendMsgToUPFWithCompletion does not call the batch finished: a caller that releases a
+// UE address on a finished removal must not take a removal nobody answered for one that
+// happened.
+var errDatapathRefused = errors.New("the datapath refused the rule")
+
+// refused reports whether the datapath answered and declined.
+func refused(err error) bool {
+	return errors.Is(err, errDatapathRefused)
+}
+
+// rpcOutcome is what one worker of a batch reports to GRPCJoin about the rule it sent. It
+// is a set of flags, because the two things it reports are independent: a worker that
+// lost one command to a failed RPC and then had another refused is both, and reporting
+// only the refusal would have the batch confirmed while the lost command may still land.
+type rpcOutcome uint8
+
+const (
+	// rpcTaken: the datapath answered every command and took each one.
+	rpcTaken rpcOutcome = 0
+	// rpcRefused: the datapath declined a command, or the rule could not be translated
+	// or marshalled and so was not all sent.
+	rpcRefused rpcOutcome = 1 << 0
+	// rpcUncertain: at least one command failed without an answer -- most often an RPC
+	// that did not complete -- so whether the datapath holds it, or still will once the
+	// RPC lands, is unknown.
+	rpcUncertain rpcOutcome = 1 << 1
+)
+
+// rpcWorker accumulates what one worker learns from the commands it sends. A worker
+// reports w.outcome() on every exit, and sets finished once it has sent every command;
+// any earlier exit is a refusal, together with whatever uncertainty came before it.
+type rpcWorker struct {
+	uncertain bool
+	finished  bool
+}
+
+// stop records the result of one command and reports whether the worker has to give up
+// on its rule: only a refusal does. Any other error leaves the worker going, as it always
+// has, but makes its outcome uncertain.
+func (w *rpcWorker) stop(err error) bool {
+	if refused(err) {
+		return true
 	}
 
-	methods := [...]string{"add", "add", "delete", "clear"}
+	if err != nil {
+		w.uncertain = true
+	}
+
+	return false
+}
+
+// outcome is the worker's result: refused unless it finished, and uncertain if any
+// command it sent went unanswered, whichever way it ended.
+func (w *rpcWorker) outcome() rpcOutcome {
+	outcome := rpcTaken
+
+	if !w.finished {
+		outcome |= rpcRefused
+	}
+
+	if w.uncertain {
+		outcome |= rpcUncertain
+	}
+
+	return outcome
+}
+
+// commandOutcome reports what the datapath did with a module command: nil if it took it,
+// the transport error if the RPC did not complete, and otherwise a refusal carrying the
+// module's own words.
+//
+// A delete has one exception. "The rule is not there" is the state a delete asks for, not
+// a failure to reach it, and deletes legitimately name rules that were never programmed:
+// a batch that timed out is answered accepted with an unknown subset of its rules in
+// place, and the session's later deletion names all of them. Reporting that as a refusal
+// would reject deletions that did exactly what they were asked to do.
+func commandOutcome(module string, method upfMsgType, methodName string,
+	resp *pb.CommandResponse, err error,
+) error {
+	if err != nil {
+		logger.BessLog.Errorf("%v %v did not complete: %v", module, methodName, err)
+
+		return err
+	}
+
+	if resp.GetError() == nil {
+		return nil
+	}
+
+	if method == upfMsgTypeDel && resp.GetError().GetCode() == errnoNoEntry {
+		logger.BessLog.Debugf("%v %v: the datapath did not hold the rule", module, methodName)
+
+		return nil
+	}
+
+	logger.BessLog.Errorf("%v %v was refused: %v", module, methodName, resp.GetError())
+
+	return fmt.Errorf("%v %v: %v: %w", module, methodName, resp.GetError(), errDatapathRefused)
+}
+
+// processPDR programs one PDR into the datapath's match table and reports whether the
+// datapath took it.
+//
+// The return value is the point. This used to log the failure and return nothing, so
+// addPDR and delPDR told GRPCJoin the rule was programmed whatever the module answered,
+// and the cause SendMsgToUPF derives from that join could not be anything but accepted.
+func (b *bess) processPDR(ctx context.Context, arg *anypb.Any, method upfMsgType) error {
+	if method != upfMsgTypeAdd && method != upfMsgTypeDel && method != upfMsgTypeClear {
+		return ErrInvalidArgument("method name", method)
+	}
+
+	methods := [...]string{upfMethodAdd, upfMethodAdd, upfMethodDelete, upfMethodClear}
 
 	resp, err := b.client.ModuleCommand(ctx, &pb.CommandRequest{
 		Name: "pdrLookup",
@@ -864,13 +1222,14 @@ func (b *bess) processPDR(ctx context.Context, arg *anypb.Any, method upfMsgType
 
 	logger.BessLog.Debugf("pdrlookup resp: %v", resp)
 
-	if err != nil || resp.GetError() != nil {
-		logger.BessLog.Errorf("pdrLookup method failed with resp: %v, err: %v", resp, err)
-	}
+	return commandOutcome("pdrLookup", method, methods[method], resp, err)
 }
 
-func (b *bess) addPDR(ctx context.Context, done chan<- bool, p pdr) {
+func (b *bess) addPDR(ctx context.Context, done chan<- rpcOutcome, p pdr) {
 	go func() {
+		var w rpcWorker
+		defer func() { done <- w.outcome() }()
+
 		var (
 			arg *anypb.Any
 			err error
@@ -927,18 +1286,23 @@ func (b *bess) addPDR(ctx context.Context, done chan<- bool, p pdr) {
 
 			arg, err = anypb.New(f)
 			if err != nil {
-				logger.BessLog.Infoln("error marshalling the rule", f, err)
+				logger.BessLog.Infoln(errMarshalRule, f, err)
 				return
 			}
 
-			b.processPDR(ctx, arg, upfMsgTypeAdd)
+			if w.stop(b.processPDR(ctx, arg, upfMsgTypeAdd)) {
+				return
+			}
 		}
-		done <- true
+		w.finished = true
 	}()
 }
 
-func (b *bess) delPDR(ctx context.Context, done chan<- bool, p pdr) {
+func (b *bess) delPDR(ctx context.Context, done chan<- rpcOutcome, p pdr) {
 	go func() {
+		var w rpcWorker
+		defer func() { done <- w.outcome() }()
+
 		var (
 			arg *anypb.Any
 			err error
@@ -977,98 +1341,124 @@ func (b *bess) delPDR(ctx context.Context, done chan<- bool, p pdr) {
 
 			arg, err = anypb.New(f)
 			if err != nil {
-				logger.BessLog.Errorln("error marshalling the rule", f, err)
+				logger.BessLog.Errorln(errMarshalRule, f, err)
 				return
 			}
 
-			b.processPDR(ctx, arg, upfMsgTypeDel)
+			if w.stop(b.processPDR(ctx, arg, upfMsgTypeDel)) {
+				return
+			}
 		}
-		done <- true
+		w.finished = true
 	}()
 }
 
-func (b *bess) addQER(ctx context.Context, done chan<- bool, qer qer) {
+func (b *bess) addQER(ctx context.Context, done chan<- rpcOutcome, qer qer) {
 	go func() {
-		var (
-			cir, pir, cbs, ebs, pbs, gate uint64
-			srcIface                      uint8
-		)
+		var w rpcWorker
+		defer func() { done <- w.outcome() }()
 
-		// Uplink QER
-		srcIface = access
-
-		// Lookup QCI from QFI, else try default QCI.
-		qosVal, ok := b.qciQosMap[qer.qfi]
-		if !ok {
-			logger.BessLog.Debugf("number of config for qfi/qci: %v using default burst size", qer.qfi)
-
-			qosVal = b.qciQosMap[0]
+		// Uplink
+		if w.stop(b.handleUplinkQER(ctx, qer)) {
+			return
+		}
+		// Downlink
+		if w.stop(b.handleDownlinkQER(ctx, qer)) {
+			return
 		}
 
-		cbs = maxUint64(calcBurstSizeFromRate(qer.ulGbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.cbs))
-		ebs = maxUint64(calcBurstSizeFromRate(qer.ulMbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.ebs))
-		pbs = maxUint64(calcBurstSizeFromRate(qer.ulMbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.ebs))
-
-		if qer.ulStatus != ie.GateStatusOpen {
-			gate = qerGateStatusDrop
-		} else if qer.ulMbr != 0 || qer.ulGbr != 0 {
-			/* MBR/GBR is received in Kilobits/sec.
-			   CIR/PIR is sent in bytes */
-			cir = maxUint64(((qer.ulGbr * 1000) / 8), 1)
-			pir = maxUint64(((qer.ulMbr * 1000) / 8), cir)
-			gate = qerGateMeter
-		} else {
-			gate = qerGateUnmeter
-		}
-
-		switch qer.qosLevel {
-		case ApplicationQos:
-			b.addApplicationQER(ctx, gate, srcIface, cir, pir, cbs, pbs, ebs, qer)
-		case SessionQos:
-			b.addSessionQER(ctx, gate, srcIface, cir, pir, cbs, pbs, ebs, qer)
-		}
-
-		// Downlink QER
-		srcIface = core
-
-		// Lookup QCI from QFI, else try default QCI.
-		qosVal, ok = b.qciQosMap[qer.qfi]
-		if !ok {
-			logger.BessLog.Debugf("number of config for qfi/qci: %v using default burst size", qer.qfi)
-
-			qosVal = b.qciQosMap[0]
-		}
-
-		cbs = maxUint64(calcBurstSizeFromRate(qer.dlGbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.cbs))
-		ebs = maxUint64(calcBurstSizeFromRate(qer.dlMbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.ebs))
-		pbs = maxUint64(calcBurstSizeFromRate(qer.dlMbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.ebs))
-
-		if qer.dlStatus != ie.GateStatusOpen {
-			gate = qerGateStatusDrop
-		} else if qer.dlMbr != 0 || qer.dlGbr != 0 {
-			/* MBR/GBR is received in Kilobits/sec.
-			   CIR/PIR is sent in bytes */
-			cir = maxUint64(((qer.dlGbr * 1000) / 8), 1)
-			pir = maxUint64(((qer.dlMbr * 1000) / 8), cir)
-			gate = qerGateMeter
-		} else {
-			gate = qerGateUnmeter
-		}
-
-		switch qer.qosLevel {
-		case ApplicationQos:
-			b.addApplicationQER(ctx, gate, srcIface, cir, pir, cbs, pbs, ebs, qer)
-		case SessionQos:
-			b.addSessionQER(ctx, gate, srcIface, cir, pir, cbs, pbs, ebs, qer)
-		}
-
-		done <- true
+		w.finished = true
 	}()
+}
+
+func (b *bess) handleUplinkQER(ctx context.Context, qer qer) error {
+	var (
+		cir, pir, cbs, ebs, pbs, gate uint64
+		srcIface                      uint8
+	)
+
+	// Uplink QER
+	srcIface = access
+
+	// Lookup QCI from QFI, else try default QCI.
+	qosVal, ok := b.qciQosMap[qer.qfi]
+	if !ok {
+		logger.BessLog.Debugf("number of config for qfi/qci: %v using default burst size", qer.qfi)
+
+		qosVal = b.qciQosMap[0]
+	}
+
+	cbs = maxUint64(calcBurstSizeFromRate(qer.ulGbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.cbs))
+	ebs = maxUint64(calcBurstSizeFromRate(qer.ulMbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.ebs))
+	pbs = maxUint64(calcBurstSizeFromRate(qer.ulMbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.ebs))
+
+	if qer.ulStatus != ie.GateStatusOpen {
+		gate = qerGateStatusDrop
+	} else if qer.ulMbr != 0 || qer.ulGbr != 0 {
+		/* MBR/GBR is received in Kilobits/sec.
+		   CIR/PIR is sent in bytes */
+		cir = maxUint64(((qer.ulGbr * 1000) / 8), 1)
+		pir = maxUint64(((qer.ulMbr * 1000) / 8), cir)
+		gate = qerGateMeter
+	} else {
+		gate = qerGateUnmeter
+	}
+
+	switch qer.qosLevel {
+	case ApplicationQos:
+		return b.addApplicationQER(ctx, gate, srcIface, cir, pir, cbs, pbs, ebs, qer)
+	case SessionQos:
+		return b.addSessionQER(ctx, gate, srcIface, cir, pir, cbs, pbs, ebs, qer)
+	}
+
+	return nil
+}
+
+func (b *bess) handleDownlinkQER(ctx context.Context, qer qer) error {
+	var (
+		cir, pir, cbs, ebs, pbs, gate uint64
+		srcIface                      uint8
+	)
+	srcIface = core
+
+	// Lookup QCI from QFI, else try default QCI.
+	qosVal, ok := b.qciQosMap[qer.qfi]
+	if !ok {
+		logger.BessLog.Debugf("number of config for qfi/qci: %v using default burst size", qer.qfi)
+
+		qosVal = b.qciQosMap[0]
+	}
+
+	cbs = maxUint64(calcBurstSizeFromRate(qer.dlGbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.cbs))
+	ebs = maxUint64(calcBurstSizeFromRate(qer.dlMbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.ebs))
+	pbs = maxUint64(calcBurstSizeFromRate(qer.dlMbr, uint64(qosVal.burstDurationMs)), uint64(qosVal.ebs))
+
+	if qer.dlStatus != ie.GateStatusOpen {
+		gate = qerGateStatusDrop
+	} else if qer.dlMbr != 0 || qer.dlGbr != 0 {
+		/* MBR/GBR is received in Kilobits/sec.
+		   CIR/PIR is sent in bytes */
+		cir = maxUint64(((qer.dlGbr * 1000) / 8), 1)
+		pir = maxUint64(((qer.dlMbr * 1000) / 8), cir)
+		gate = qerGateMeter
+	} else {
+		gate = qerGateUnmeter
+	}
+
+	switch qer.qosLevel {
+	case ApplicationQos:
+		return b.addApplicationQER(ctx, gate, srcIface, cir, pir, cbs, pbs, ebs, qer)
+	case SessionQos:
+		return b.addSessionQER(ctx, gate, srcIface, cir, pir, cbs, pbs, ebs, qer)
+	}
+
+	return nil
 }
 
 func (b *bess) addApplicationQER(ctx context.Context, gate uint64, srcIface uint8,
 	cir uint64, pir uint64, cbs uint64, pbs uint64,
-	ebs uint64, qer qer) {
+	ebs uint64, qer qer,
+) error {
 	var (
 		arg *anypb.Any
 		err error
@@ -1093,20 +1483,18 @@ func (b *bess) addApplicationQER(ctx context.Context, gate uint64, srcIface uint
 
 	arg, err = anypb.New(q)
 	if err != nil {
-		logger.BessLog.Errorln("error marshalling the rule", q, err)
-		return
+		logger.BessLog.Errorln(errMarshalRule, q, err)
+		return err
 	}
 
-	qosTableName := AppQerLookup
-
-	err = b.processQER(ctx, arg, upfMsgTypeAdd, qosTableName)
-	if err != nil {
-		logger.BessLog.Errorln("process QER failed for appQERLookup add operation")
-	}
+	return b.processQER(ctx, arg, upfMsgTypeAdd, AppQerLookup)
 }
 
-func (b *bess) delQER(ctx context.Context, done chan<- bool, qer qer) {
+func (b *bess) delQER(ctx context.Context, done chan<- rpcOutcome, qer qer) {
 	go func() {
+		var w rpcWorker
+		defer func() { done <- w.outcome() }()
+
 		var srcIface uint8
 
 		// Uplink QER
@@ -1114,9 +1502,13 @@ func (b *bess) delQER(ctx context.Context, done chan<- bool, qer qer) {
 
 		switch qer.qosLevel {
 		case ApplicationQos:
-			b.delApplicationQER(ctx, srcIface, qer)
+			if w.stop(b.delApplicationQER(ctx, srcIface, qer)) {
+				return
+			}
 		case SessionQos:
-			b.delSessionQER(ctx, srcIface, qer)
+			if w.stop(b.delSessionQER(ctx, srcIface, qer)) {
+				return
+			}
 		}
 
 		// Downlink QER
@@ -1124,17 +1516,22 @@ func (b *bess) delQER(ctx context.Context, done chan<- bool, qer qer) {
 
 		switch qer.qosLevel {
 		case ApplicationQos:
-			b.delApplicationQER(ctx, srcIface, qer)
+			if w.stop(b.delApplicationQER(ctx, srcIface, qer)) {
+				return
+			}
 		case SessionQos:
-			b.delSessionQER(ctx, srcIface, qer)
+			if w.stop(b.delSessionQER(ctx, srcIface, qer)) {
+				return
+			}
 		}
 
-		done <- true
+		w.finished = true
 	}()
 }
 
 func (b *bess) delApplicationQER(
-	ctx context.Context, srcIface uint8, qer qer) {
+	ctx context.Context, srcIface uint8, qer qer,
+) error {
 	var (
 		arg *anypb.Any
 		err error
@@ -1150,25 +1547,21 @@ func (b *bess) delApplicationQER(
 
 	arg, err = anypb.New(q)
 	if err != nil {
-		logger.BessLog.Infoln("error marshalling the rule", q, err)
-		return
+		logger.BessLog.Infoln(errMarshalRule, q, err)
+		return err
 	}
 
-	qosTableName := AppQerLookup
-
-	err = b.processQER(ctx, arg, upfMsgTypeDel, qosTableName)
-	if err != nil {
-		logger.BessLog.Errorln("process QER failed for appQERLookup del operation")
-	}
+	return b.processQER(ctx, arg, upfMsgTypeDel, AppQerLookup)
 }
 
-func (b *bess) processFAR(ctx context.Context, arg *anypb.Any, method upfMsgType) {
+// processFAR programs one FAR into the datapath's forwarding table and reports whether
+// the datapath took it. See processPDR for why the return value matters.
+func (b *bess) processFAR(ctx context.Context, arg *anypb.Any, method upfMsgType) error {
 	if method != upfMsgTypeAdd && method != upfMsgTypeDel && method != upfMsgTypeClear {
-		logger.BessLog.Errorln("invalid method name:", method)
-		return
+		return ErrInvalidArgument("method name", method)
 	}
 
-	methods := [...]string{"add", "add", "delete", "clear"}
+	methods := [...]string{upfMethodAdd, upfMethodAdd, upfMethodDelete, upfMethodClear}
 
 	resp, err := b.client.ModuleCommand(ctx, &pb.CommandRequest{
 		Name: "farLookup",
@@ -1178,18 +1571,16 @@ func (b *bess) processFAR(ctx context.Context, arg *anypb.Any, method upfMsgType
 
 	logger.BessLog.Debugf("farlookup resp: %v", resp)
 
-	if err != nil || resp.GetError() != nil {
-		logger.BessLog.Errorf("farLookup method failed with resp: %v, err: %v", resp, err)
-	}
+	return commandOutcome("farLookup", method, methods[method], resp, err)
 }
 
 func (b *bess) processGtpuPathMonitoring(ctx context.Context, arg *anypb.Any, method upfMsgType) {
 	if method != upfMsgTypeAdd && method != upfMsgTypeDel && method != upfMsgTypeClear {
-		logger.BessLog.Errorln("invalid method name:", method)
+		logger.BessLog.Errorln(errInvalidMethodName, method)
 		return
 	}
 
-	methods := [...]string{"add", "add", "delete", "clear"}
+	methods := [...]string{upfMethodAdd, upfMethodAdd, upfMethodDelete, upfMethodClear}
 
 	resp, err := b.client.ModuleCommand(ctx, &pb.CommandRequest{
 		Name: "gtpuPathMonitoring",
@@ -1224,8 +1615,11 @@ func (b *bess) setActionValue(f far) uint8 {
 	return farDrop
 }
 
-func (b *bess) addFAR(ctx context.Context, done chan<- bool, far far) {
+func (b *bess) addFAR(ctx context.Context, done chan<- rpcOutcome, far far) {
 	go func() {
+		var w rpcWorker
+		defer func() { done <- w.outcome() }()
+
 		var (
 			arg *anypb.Any
 			err error
@@ -1250,32 +1644,35 @@ func (b *bess) addFAR(ctx context.Context, done chan<- bool, far far) {
 
 		arg, err = anypb.New(f)
 		if err != nil {
-			logger.BessLog.Infoln("error marshalling the rule", f, err)
+			logger.BessLog.Infoln(errMarshalRule, f, err)
 			return
 		}
 
-		b.processFAR(ctx, arg, upfMsgTypeAdd)
-
-		if enableGtpuPathMonitoring {
-			g := &pb.GtpuPathMonitoringCommandAddDeleteArg{
-				GnbIp: far.tunnelIP4Dst, /* gnb ip */
-			}
-
-			arg, err = anypb.New(g)
-			if err != nil {
-				logger.BessLog.Infoln("error marshalling data", g, err)
-				return
-			}
-
-			b.processGtpuPathMonitoring(ctx, arg, upfMsgTypeAdd)
+		if w.stop(b.processFAR(ctx, arg, upfMsgTypeAdd)) {
+			return
 		}
 
-		done <- true
+		if enableGtpuPathMonitoring {
+			// A modification reaches here too, with the FAR's new version, so the
+			// registration moves with the FAR rather than being added again.
+			// Path monitoring is not a forwarding rule: a session is programmed
+			// whether or not monitoring was set up for its gNB, so its result does
+			// not decide the batch.
+			unregister, register := b.movePathMonitoring(
+				pathMonitoringKey{far.fseID, far.farID}, far.tunnelIP4Dst)
+			b.sendPathMonitoring(ctx, upfMsgTypeDel, unregister)
+			b.sendPathMonitoring(ctx, upfMsgTypeAdd, register)
+		}
+
+		w.finished = true
 	}()
 }
 
-func (b *bess) delFAR(ctx context.Context, done chan<- bool, far far) {
+func (b *bess) delFAR(ctx context.Context, done chan<- rpcOutcome, far far) {
 	go func() {
+		var w rpcWorker
+		defer func() { done <- w.outcome() }()
+
 		var (
 			arg *anypb.Any
 			err error
@@ -1290,52 +1687,59 @@ func (b *bess) delFAR(ctx context.Context, done chan<- bool, far far) {
 
 		arg, err = anypb.New(f)
 		if err != nil {
-			logger.BessLog.Infoln("error marshalling the rule", f, err)
+			logger.BessLog.Infoln(errMarshalRule, f, err)
 			return
 		}
 
-		b.processFAR(ctx, arg, upfMsgTypeDel)
-
-		if enableGtpuPathMonitoring {
-			g := &pb.GtpuPathMonitoringCommandAddDeleteArg{
-				GnbIp: far.tunnelIP4Dst, /* gnb ip */
-			}
-
-			arg, err = anypb.New(g)
-			if err != nil {
-				logger.BessLog.Infoln("error marshalling data", g, err)
-				return
-			}
-
-			b.processGtpuPathMonitoring(ctx, arg, upfMsgTypeDel)
+		if w.stop(b.processFAR(ctx, arg, upfMsgTypeDel)) {
+			return
 		}
 
-		done <- true
+		// Reached only once the datapath has removed the FAR: a refused delete keeps the
+		// record, so a retried delete unregisters the gNB exactly once.
+		if enableGtpuPathMonitoring {
+			unregister, _ := b.movePathMonitoring(pathMonitoringKey{far.fseID, far.farID}, 0)
+			if unregister == 0 && simulate.delete() {
+				// A `simulate delete` process keeps what a `simulate create` process
+				// programmed, but not its record, so it unregisters the FAR's own
+				// address. One run deletes each session once.
+				unregister = far.tunnelIP4Dst
+			}
+
+			b.sendPathMonitoring(ctx, upfMsgTypeDel, unregister)
+		}
+
+		w.finished = true
 	}()
 }
 
-func (b *bess) processSliceMeter(ctx context.Context, arg *anypb.Any, method upfMsgType) {
+// processSliceMeter programs one slice meter and reports whether the datapath took it.
+// See processPDR for why the return value matters.
+func (b *bess) processSliceMeter(ctx context.Context, arg *anypb.Any, method upfMsgType) error {
 	if method != upfMsgTypeAdd && method != upfMsgTypeDel && method != upfMsgTypeClear {
-		logger.BessLog.Errorln("invalid method name:", method)
-		return
+		return ErrInvalidArgument("method name", method)
 	}
 
-	methods := [...]string{"add", "add", "delete", "clear"}
+	methods := [...]string{upfMethodAdd, upfMethodAdd, upfMethodDelete, upfMethodClear}
 
-	_, err := b.client.ModuleCommand(
+	resp, err := b.client.ModuleCommand(
 		ctx, &pb.CommandRequest{
 			Name: "sliceMeter",
 			Cmd:  methods[method],
 			Arg:  arg,
 		},
 	)
-	if err != nil {
-		logger.BessLog.Errorln("sliceMeter method failed:", err)
-	}
+
+	logger.BessLog.Debugf("sliceMeter resp: %v", resp)
+
+	return commandOutcome("sliceMeter", method, methods[method], resp, err)
 }
 
-func (b *bess) addSliceMeter(ctx context.Context, done chan<- bool, meterConfig SliceMeterConfig) {
+func (b *bess) addSliceMeter(ctx context.Context, done chan<- rpcOutcome, meterConfig SliceMeterConfig) {
 	go func() {
+		var w rpcWorker
+		defer func() { done <- w.outcome() }()
+
 		var (
 			arg                           *anypb.Any
 			err                           error
@@ -1343,92 +1747,119 @@ func (b *bess) addSliceMeter(ctx context.Context, done chan<- bool, meterConfig 
 		)
 
 		// Uplink N6 slice meter config
-		if meterConfig.N6RateBps != 0 {
-			gate = sliceMeterGateMeter
-			cir = 1                         // Mark all traffic as yellow
-			pir = meterConfig.N6RateBps / 8 // bit/s to byte/s
-		} else {
-			gate = sliceMeterGateUnmeter
-		}
-
-		if meterConfig.N6BurstBytes != 0 {
-			cbs = 1 // Mark all traffic as yellow
-			pbs = meterConfig.N6BurstBytes
-			ebs = 0 // Unused
-		} else {
-			cbs = 1 // Mark all traffic as yellow
-			pbs = DefaultBurstSize
-			ebs = 0 // Unused
-		}
-
-		logger.BessLog.Debugln("uplink slice: cir:", cir, ", pir:", pir, ", cbs:", cbs, ", pbs:", pbs)
-
-		q := &pb.QosCommandAddArg{
-			Gate:              gate,
-			Cir:               cir,                                          /* committed info rate */
-			Pir:               pir,                                          /* peak info rate */
-			Cbs:               cbs,                                          /* committed burst size */
-			Pbs:               pbs,                                          /* Peak burst size */
-			Ebs:               ebs,                                          /* Excess burst size */
-			OptionalDeductLen: &pb.QosCommandAddArg_DeductLen{DeductLen: 0}, /* Include all headers */
-			Fields: []*pb.FieldData{
-				intEnc(uint64(farForwardU)), /* Action */
-				intEnc(uint64(0)),           /* tunnel_out_type */
-			},
-		}
-
-		arg, err = anypb.New(q)
+		arg, err = b.handleUplinkSliceMeter(meterConfig, &cir, &pir, &cbs, &ebs, &pbs, &gate)
 		if err != nil {
-			logger.BessLog.Errorln("error marshalling the rule", q, err)
 			return
 		}
 
-		b.processSliceMeter(ctx, arg, upfMsgTypeAdd)
+		if w.stop(b.processSliceMeter(ctx, arg, upfMsgTypeAdd)) {
+			return
+		}
 
 		// Downlink N3 slice meter config
-		if meterConfig.N3RateBps != 0 {
-			gate = sliceMeterGateMeter
-			cir = 1                         // Mark all traffic as yellow
-			pir = meterConfig.N3RateBps / 8 // bit/s to byte/s
-		} else {
-			gate = sliceMeterGateUnmeter
-		}
-
-		if meterConfig.N3BurstBytes != 0 {
-			cbs = 1 // Mark all traffic as yellow
-			pbs = meterConfig.N3BurstBytes
-			ebs = 0 // Unused
-		} else {
-			cbs = 1 // Mark all traffic as yellow
-			pbs = DefaultBurstSize
-			ebs = 0 // Unused
-		}
-
-		logger.BessLog.Debugln("downlink slice: cir:", cir, ", pir:", pir, ", cbs:", cbs, ", pbs:", pbs)
-		// TODO: packet deduction should take GTPU extension header into account
-		q = &pb.QosCommandAddArg{
-			Gate:              gate,
-			Cir:               cir,                                           /* committed info rate */
-			Pir:               pir,                                           /* peak info rate */
-			Cbs:               cbs,                                           /* committed burst size */
-			Pbs:               pbs,                                           /* Peak burst size */
-			Ebs:               ebs,                                           /* Excess burst size */
-			OptionalDeductLen: &pb.QosCommandAddArg_DeductLen{DeductLen: 50}, /* Exclude Ethernet,IP,UDP,GTP header */
-			Fields: []*pb.FieldData{
-				intEnc(uint64(farForwardD)), /* Action */
-				intEnc(uint64(1)),           /* tunnel_out_type */
-			},
-		}
-
-		arg, err = anypb.New(q)
+		arg, err = b.handleDownlinkSliceMeter(meterConfig, &cir, &pir, &cbs, &ebs, &pbs, &gate)
 		if err != nil {
-			logger.BessLog.Errorln("error marshalling the rule", q, err)
 			return
 		}
 
-		b.processSliceMeter(ctx, arg, upfMsgTypeAdd)
-		done <- true
+		if w.stop(b.processSliceMeter(ctx, arg, upfMsgTypeAdd)) {
+			return
+		}
+
+		w.finished = true
 	}()
+}
+
+func (b *bess) handleUplinkSliceMeter(
+	meterConfig SliceMeterConfig,
+	cir, pir, cbs, ebs, pbs, gate *uint64,
+) (*anypb.Any, error) {
+	if meterConfig.N6RateBps != 0 {
+		*gate = sliceMeterGateMeter
+		*cir = 1                         // Mark all traffic as yellow
+		*pir = meterConfig.N6RateBps / 8 // bit/s to byte/s
+	} else {
+		*gate = sliceMeterGateUnmeter
+	}
+
+	if meterConfig.N6BurstBytes != 0 {
+		*cbs = 1 // Mark all traffic as yellow
+		*pbs = meterConfig.N6BurstBytes
+		*ebs = 0 // Unused
+	} else {
+		*cbs = 1 // Mark all traffic as yellow
+		*pbs = DefaultBurstSize
+		*ebs = 0 // Unused
+	}
+
+	logger.BessLog.Debugf("uplink slice: cir: %d, pir: %d, cbs: %d, pbs: %d", *cir, *pir, *cbs, *pbs)
+
+	q := &pb.QosCommandAddArg{
+		Gate:              *gate,
+		Cir:               *cir,                                         /* committed info rate */
+		Pir:               *pir,                                         /* peak info rate */
+		Cbs:               *cbs,                                         /* committed burst size */
+		Pbs:               *pbs,                                         /* Peak burst size */
+		Ebs:               *ebs,                                         /* Excess burst size */
+		OptionalDeductLen: &pb.QosCommandAddArg_DeductLen{DeductLen: 0}, /* Include all headers */
+		Fields: []*pb.FieldData{
+			intEnc(uint64(farForwardU)), /* Action */
+			intEnc(uint64(0)),           /* tunnel_out_type */
+		},
+	}
+
+	arg, err := anypb.New(q)
+	if err != nil {
+		logger.BessLog.Errorln(errMarshalRule, q, err)
+		return nil, err
+	}
+	return arg, nil
+}
+
+func (b *bess) handleDownlinkSliceMeter(
+	meterConfig SliceMeterConfig,
+	cir, pir, cbs, ebs, pbs, gate *uint64,
+) (*anypb.Any, error) {
+	if meterConfig.N3RateBps != 0 {
+		*gate = sliceMeterGateMeter
+		*cir = 1                         // Mark all traffic as yellow
+		*pir = meterConfig.N3RateBps / 8 // bit/s to byte/s
+	} else {
+		*gate = sliceMeterGateUnmeter
+	}
+
+	if meterConfig.N3BurstBytes != 0 {
+		*cbs = 1 // Mark all traffic as yellow
+		*pbs = meterConfig.N3BurstBytes
+		*ebs = 0 // Unused
+	} else {
+		*cbs = 1 // Mark all traffic as yellow
+		*pbs = DefaultBurstSize
+		*ebs = 0 // Unused
+	}
+
+	logger.BessLog.Debugf("downlink slice: cir: %d, pir: %d, cbs: %d, pbs: %d", *cir, *pir, *cbs, *pbs)
+	// TODO: packet deduction should take GTPU extension header into account
+	q := &pb.QosCommandAddArg{
+		Gate:              *gate,
+		Cir:               *cir,                                          /* committed info rate */
+		Pir:               *pir,                                          /* peak info rate */
+		Cbs:               *cbs,                                          /* committed burst size */
+		Pbs:               *pbs,                                          /* Peak burst size */
+		Ebs:               *ebs,                                          /* Excess burst size */
+		OptionalDeductLen: &pb.QosCommandAddArg_DeductLen{DeductLen: 50}, /* Exclude Ethernet,IP,UDP,GTP header */
+		Fields: []*pb.FieldData{
+			intEnc(uint64(farForwardD)), /* Action */
+			intEnc(uint64(1)),           /* tunnel_out_type */
+		},
+	}
+
+	arg, err := anypb.New(q)
+	if err != nil {
+		logger.BessLog.Errorln(errMarshalRule, q, err)
+		return nil, err
+	}
+	return arg, nil
 }
 
 func (b *bess) processQER(ctx context.Context, arg *anypb.Any, method upfMsgType, qosTableName string) error {
@@ -1436,7 +1867,7 @@ func (b *bess) processQER(ctx context.Context, arg *anypb.Any, method upfMsgType
 		return ErrInvalidArgument("method name", method)
 	}
 
-	methods := [...]string{"add", "add", "delete", "clear"}
+	methods := [...]string{upfMethodAdd, upfMethodAdd, upfMethodDelete, upfMethodClear}
 
 	resp, err := b.client.ModuleCommand(ctx, &pb.CommandRequest{
 		Name: qosTableName,
@@ -1446,17 +1877,13 @@ func (b *bess) processQER(ctx context.Context, arg *anypb.Any, method upfMsgType
 
 	logger.BessLog.Debugf("qerlookup resp: %v", resp)
 
-	if err != nil || resp.GetError() != nil {
-		logger.BessLog.Errorf("%v for qer %v failed with resp: %v, error: %v", qosTableName, methods[method], resp, err)
-		return err
-	}
-
-	return nil
+	return commandOutcome(qosTableName, method, methods[method], resp, err)
 }
 
 func (b *bess) addSessionQER(ctx context.Context, gate uint64, srcIface uint8,
 	cir uint64, pir uint64, cbs uint64,
-	pbs uint64, ebs uint64, qer qer) {
+	pbs uint64, ebs uint64, qer qer,
+) error {
 	var (
 		arg *anypb.Any
 		err error
@@ -1477,19 +1904,14 @@ func (b *bess) addSessionQER(ctx context.Context, gate uint64, srcIface uint8,
 
 	arg, err = anypb.New(q)
 	if err != nil {
-		logger.BessLog.Errorln("error marshalling the rule", q, err)
-		return
+		logger.BessLog.Errorln(errMarshalRule, q, err)
+		return err
 	}
 
-	qosTableName := SessQerLookup
-
-	err = b.processQER(ctx, arg, upfMsgTypeAdd, qosTableName)
-	if err != nil {
-		logger.BessLog.Errorln("process QER failed for sessionQERLookup add operation")
-	}
+	return b.processQER(ctx, arg, upfMsgTypeAdd, SessQerLookup)
 }
 
-func (b *bess) delSessionQER(ctx context.Context, srcIface uint8, qer qer) {
+func (b *bess) delSessionQER(ctx context.Context, srcIface uint8, qer qer) error {
 	var (
 		arg *anypb.Any
 		err error
@@ -1504,36 +1926,57 @@ func (b *bess) delSessionQER(ctx context.Context, srcIface uint8, qer qer) {
 
 	arg, err = anypb.New(q)
 	if err != nil {
-		logger.BessLog.Errorln("error marshalling the rule", q, err)
-		return
+		logger.BessLog.Errorln(errMarshalRule, q, err)
+		return err
 	}
 
-	qosTableName := SessQerLookup
-
-	err = b.processQER(ctx, arg, upfMsgTypeDel, qosTableName)
-	if err != nil {
-		logger.BessLog.Errorln("process QER failed for sessionQERLookup del operation")
-	}
+	return b.processQER(ctx, arg, upfMsgTypeDel, SessQerLookup)
 }
 
-func (b *bess) GRPCJoin(calls int, timeout time.Duration, done chan bool) bool {
+// GRPCJoin waits for the given number of asynchronous operations, each of which reports
+// exactly one outcome on done. It reports three separate things: whether the batch
+// completed within the timeout, whether none of its operations was refused, and whether
+// every one of them was answered -- none lost to an RPC that did not complete. A batch
+// that did not complete is neither.
+//
+// They are separate because they tell a caller different things about the datapath. A
+// batch that completed and failed leaves it in a state the caller knows: every operation
+// has finished and reported. A batch that timed out leaves an unknown subset programmed
+// and still in flight, so a caller cannot conclude anything about what the datapath now
+// holds -- and nor, for its own rule, can one that completed with an operation whose RPC
+// failed, which is what confirmed reports.
+//
+// It waits for every operation to report rather than returning as soon as one fails.
+// The callers use the result to decide what the datapath now holds, and an operation
+// still in flight when the caller has moved on can be overtaken by a later one that
+// touches the same rule — leaving the datapath holding a rule the caller believes it
+// has already replaced. A failing batch therefore costs up to the full timeout instead
+// of returning at the first failure, which the timeout already bounds.
+func (b *bess) GRPCJoin(
+	calls int, timeout time.Duration, done chan rpcOutcome,
+) (completed, succeeded, confirmed bool) {
 	boom := time.After(timeout)
+	succeeded, confirmed = true, true
 
-	for {
+	for calls > 0 {
 		select {
-		case ok := <-done:
-			if !ok {
+		case outcome := <-done:
+			if outcome&rpcRefused != 0 {
 				logger.BessLog.Errorln("error making GRPC calls")
-				return false
+
+				succeeded = false
+			}
+
+			if outcome&rpcUncertain != 0 {
+				confirmed = false
 			}
 
 			calls--
-			if calls == 0 {
-				return true
-			}
 		case <-boom:
 			logger.BessLog.Infoln("timed out adding entries")
-			return false
+			return false, false, false
 		}
 	}
+
+	return true, succeeded, confirmed
 }

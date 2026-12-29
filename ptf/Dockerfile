@@ -3,93 +3,101 @@
 
 # Docker image to run PTF-based tests
 
-ARG SCAPY_VER=2.4.5
-ARG PTF_VER=c5299ea2e27386653209af458757b3b15e5dec5d
-ARG TREX_VER=2.92-scapy-2.4.5
+# Cisco TRex v3.06 is commit 46be64bedbe9d505dfb55099c38119d6e86267ca.
+ARG TREX_VER=3.06
+ARG TREX_REPO=cisco-system-traffic-generator/trex-core
+ARG TREX_ARCHIVE_SHA256=869c9120a427c507e023a12716ffd0332232a2c8c13e86b63d46a3e15d02b509
+ARG TREX_APPLY_UPF_PATCHES=1
 ARG TREX_EXT_LIBS=/external_libs
 ARG TREX_LIBS=/trex_python
-ARG UNITTEST_XML_REPORTING_VER=3.0.4
-ARG PROTOBUF_VER=3.20
 # Install dependencies for general PTF test definitions
-FROM ubuntu:22.04 AS ptf-deps
-
-ARG SCAPY_VER
-ARG PTF_VER
-ARG UNITTEST_XML_REPORTING_VER
-ARG PROTOBUF_VER
-ARG GRPC_VER
+FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS ptf-deps
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
+    build-essential \
     python3 \
-    python3-pip \
-    python3-setuptools \
+    python3-dev \
+    python3-venv \
     git && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install --no-cache-dir --root /python_output \
-    git+https://github.com/p4lang/ptf@$PTF_VER \
-    protobuf==$PROTOBUF_VER \
-    grpcio \
-    unittest-xml-reporting==$UNITTEST_XML_REPORTING_VER
+COPY requirements-ptf.txt /tmp/requirements-ptf.txt
+
+RUN python3 -m venv /opt/ptf-venv && \
+    /opt/ptf-venv/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-ptf.txt && \
+    /opt/ptf-venv/bin/pip check
 
 # Install TRex traffic gen and library for TRex API
-FROM alpine:3.22 AS trex-builder
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS trex-builder
 ARG TREX_VER
+ARG TREX_REPO
+ARG TREX_ARCHIVE_SHA256
+ARG TREX_APPLY_UPF_PATCHES
 ARG TREX_EXT_LIBS
 ARG TREX_LIBS
 
 ENV TREX_SCRIPT_DIR=/trex-core-${TREX_VER}/scripts
 
-RUN apk update && apk add --no-cache -U wget && \
-    wget https://github.com/stratum/trex-core/archive/v${TREX_VER}.zip && \
-    unzip -qq v${TREX_VER}.zip && \
+COPY patches/ /patches/
+
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+
+RUN apk add --no-cache patch wget unzip && \
+    wget -q -O trex.zip https://github.com/${TREX_REPO}/archive/v${TREX_VER}.zip && \
+    echo "${TREX_ARCHIVE_SHA256}  trex.zip" | sha256sum -c - && \
+    unzip -qq trex.zip && \
+    if [ "${TREX_APPLY_UPF_PATCHES}" = 1 ]; then \
+        for trex_patch in /patches/trex/*.patch; do \
+            patch -d /trex-core-${TREX_VER} -p1 < "${trex_patch}" || exit 1; \
+        done; \
+    fi && \
     mkdir -p /output/${TREX_EXT_LIBS} && \
     mkdir -p /output/${TREX_LIBS} && \
-    cp -r ${TREX_SCRIPT_DIR}/automation/trex_control_plane/interactive/* /output/${TREX_LIBS} && \
-    cp -r ${TREX_SCRIPT_DIR}/external_libs/* /output/${TREX_EXT_LIBS} && \
-    cp -r ${TREX_SCRIPT_DIR}/automation/trex_control_plane/stf/trex_stf_lib /output/${TREX_LIBS}
+    cp -r ${TREX_SCRIPT_DIR}/automation/trex_control_plane/interactive/trex /output/${TREX_LIBS} && \
+    cp -r ${TREX_SCRIPT_DIR}/automation/trex_control_plane/interactive/trex_stl_lib /output/${TREX_LIBS} && \
+    for trex_ext_lib in dpkt-1.9.1 jsonrpclib-pelix-0.4.1 pyyaml-3.11 pyzmq-ctypes repoze simpy-3.0.10 simple_enum texttable-0.8.4 trex-openssl; do \
+        cp -r ${TREX_SCRIPT_DIR}/external_libs/${trex_ext_lib} /output/${TREX_EXT_LIBS}; \
+    done && \
+    cp -r ${TREX_SCRIPT_DIR}/automation/trex_control_plane/stf/trex_stf_lib /output/${TREX_LIBS} && \
+    test ! -e /output/${TREX_EXT_LIBS}/scapy-2.4.3
 
 # Synthesize all dependencies for runtime
-FROM ubuntu:22.04
+FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS ptf-runtime-deps
 
 ARG TREX_EXT_LIBS
 ARG TREX_LIBS
-ARG SCAPY_VER
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     make \
     net-tools \
+    ca-certificates \
     python3 \
-    python3-setuptools \
     iproute2 \
     tcpdump \
     dumb-init \
     python3-dev \
     build-essential \
-    python3-pip \
     wget \
     netbase && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
-RUN pip3 install --no-cache-dir \
-    scipy \
-    numpy \
-    matplotlib \
-    pyyaml
+
+COPY requirements-trex.txt /tmp/requirements-trex.txt
+
+COPY --from=ptf-deps /opt/ptf-venv /opt/ptf-venv
+
+RUN /opt/ptf-venv/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-trex.txt && \
+    /opt/ptf-venv/bin/pip check
 
 ENV TREX_EXT_LIBS=${TREX_EXT_LIBS}
 ENV PYTHONPATH=${TREX_EXT_LIBS}:${TREX_LIBS}
+ENV PATH="/opt/ptf-venv/bin:${PATH}"
 
 COPY --from=trex-builder /output /
-COPY --from=ptf-deps /python_output /
 
-# Install custom scapy version from TRex so PTF tests can access certain scapy features
-# TODO: Move to a newer Scapy version compatible with latest Ubuntu versions
-WORKDIR ${TREX_EXT_LIBS}/scapy-${SCAPY_VER}
-RUN python3 setup.py install \
-    && ldconfig
+FROM ptf-runtime-deps AS ptf-runtime
 
 ENTRYPOINT []

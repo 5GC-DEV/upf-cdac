@@ -41,43 +41,53 @@ type upfCollector struct {
 	upf *upf
 }
 
+const (
+	labelDir       = "dir"
+	labelDirection = "direction"
+	labelIPAddress = "ipAddress"
+	labelFSEID     = "fseid"
+	labelIface     = "iface"
+	labelPDR       = "pdr"
+	labelUeIP      = "ue_ip"
+)
+
 func newUpfCollector(upf *upf) *upfCollector {
 	return &upfCollector{
 		packets: prometheus.NewDesc(prometheus.BuildFQName("upf", "packets", "count"),
 			"Shows the number of packets received by the UPF port",
-			[]string{"iface", "dir"}, nil,
+			[]string{labelIface, labelDir}, nil,
 		),
 		bytes: prometheus.NewDesc(prometheus.BuildFQName("upf", "bytes", "count"),
 			"Shows the number of bytes received by the UPF port",
-			[]string{"iface", "dir"}, nil,
+			[]string{labelIface, labelDir}, nil,
 		),
 		dropped: prometheus.NewDesc(prometheus.BuildFQName("upf", "dropped", "count"),
 			"Shows the number of packets dropped on receive by the UPF port",
-			[]string{"iface", "dir"}, nil,
+			[]string{labelIface, labelDir}, nil,
 		),
 		latency: prometheus.NewDesc(prometheus.BuildFQName("upf", "latency", "ns"),
 			"Shows the packet processing latency percentiles in UPF",
-			[]string{"iface"}, nil,
+			[]string{labelIface}, nil,
 		),
 		jitter: prometheus.NewDesc(prometheus.BuildFQName("upf", "jitter", "ns"),
 			"Shows the packet processing jitter percentiles in UPF",
-			[]string{"iface"}, nil,
+			[]string{labelIface}, nil,
 		),
 		gtpupackets: prometheus.NewDesc(prometheus.BuildFQName("upf", "gtpupackets", "count"),
 			"Shows the number of gtpu packets (replies) received by the UPF for a given gNB",
-			[]string{"ipAddress"}, nil,
+			[]string{labelIPAddress}, nil,
 		),
 		gtpulatencymin: prometheus.NewDesc(prometheus.BuildFQName("upf", "gtpulatencymin", "ns"),
 			"Shows the minimum latency for a gtpu path monitoring packet in UPF",
-			[]string{"ipAddress"}, nil,
+			[]string{labelIPAddress}, nil,
 		),
 		gtpulatencymean: prometheus.NewDesc(prometheus.BuildFQName("upf", "gtpulatencymean", "ns"),
 			"Shows the mean latency for a gtpu path monitoring packet in UPF",
-			[]string{"ipAddress"}, nil,
+			[]string{labelIPAddress}, nil,
 		),
 		gtpulatencymax: prometheus.NewDesc(prometheus.BuildFQName("upf", "gtpulatencymax", "ns"),
 			"Shows the maximum latency for a gtpu path monitoring packet in UPF",
-			[]string{"ipAddress"}, nil,
+			[]string{labelIPAddress}, nil,
 		),
 		upf: upf,
 	}
@@ -100,22 +110,14 @@ func (uc *upfCollector) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect writes all metrics to prometheus metric channel.
 func (uc *upfCollector) Collect(ch chan<- prometheus.Metric) {
-	uc.summaryLatencyJitter(ch)
-	uc.portStats(ch)
-	uc.summaryGtpuLatency(ch)
-}
+	m, ok := uc.upf.datapath.(upfMetricsReader)
+	if !ok {
+		return
+	}
 
-func (uc *upfCollector) portStats(ch chan<- prometheus.Metric) {
-	// When operating in sim mode there are no BESS ports
-	uc.upf.PortStats(uc, ch)
-}
-
-func (uc *upfCollector) summaryLatencyJitter(ch chan<- prometheus.Metric) {
-	uc.upf.SummaryLatencyJitter(uc, ch)
-}
-
-func (uc *upfCollector) summaryGtpuLatency(ch chan<- prometheus.Metric) {
-	uc.upf.SummaryGtpuLatency(uc, ch)
+	m.SummaryLatencyJitter(uc, ch)
+	m.PortStats(uc, ch)
+	m.SummaryGtpuLatency(uc, ch)
 }
 
 // PfcpNodeCollector makes a PFCPNode Prometheus observable.
@@ -135,19 +137,19 @@ func NewPFCPNodeCollector(node *PFCPNode) *PfcpNodeCollector {
 		node: node,
 		sessionLatency: prometheus.NewDesc(prometheus.BuildFQName("upf", "session", "latency_ns"),
 			"Shows the latency of a session in UPF",
-			[]string{"fseid", "pdr", "ue_ip"}, nil,
+			[]string{labelFSEID, labelPDR, labelUeIP, labelDirection}, nil,
 		),
 		sessionJitter: prometheus.NewDesc(prometheus.BuildFQName("upf", "session", "jitter_ns"),
 			"Shows the jitter of a session in UPF",
-			[]string{"fseid", "pdr", "ue_ip"}, nil,
+			[]string{labelFSEID, labelPDR, labelUeIP, labelDirection}, nil,
 		),
 		sessionTxPackets: prometheus.NewDesc(prometheus.BuildFQName("upf", "session", "tx_packets"),
 			"Shows the total number of packets sent for a given session in UPF",
-			[]string{"fseid", "pdr", "ue_ip"}, nil,
+			[]string{labelFSEID, labelPDR, labelUeIP, labelDirection}, nil,
 		),
 		sessionRxPackets: prometheus.NewDesc(prometheus.BuildFQName("upf", "session", "rx_packets"),
 			"Shows the total number of packets received for a given session in UPF",
-			[]string{"fseid", "pdr", "ue_ip"}, nil,
+			[]string{labelFSEID, labelPDR, labelUeIP, labelDirection}, nil,
 		),
 		ueTrafficBytes: prometheus.NewDesc(prometheus.BuildFQName("upf", "ue", "traffic_bytes"),
 			"Total bytes transferred per UE and direction",
@@ -155,11 +157,11 @@ func NewPFCPNodeCollector(node *PFCPNode) *PfcpNodeCollector {
 		),
 		sessionDroppedPackets: prometheus.NewDesc(prometheus.BuildFQName("upf", "session", "dropped_packets"),
 			"Shows the number of packets dropped for a given session in UPF",
-			[]string{"fseid", "pdr", "ue_ip"}, nil,
+			[]string{labelFSEID, labelPDR, labelUeIP, labelDirection}, nil,
 		),
 		sessionTxBytes: prometheus.NewDesc(prometheus.BuildFQName("upf", "session", "tx_bytes"),
-			"Shows the total number of bytes for a given session in UPF",
-			[]string{"fseid", "pdr", "ue_ip"}, nil,
+			"Shows the total number of bytes for a given session in UPF. Downlink bytes include GTP-U encapsulation",
+			[]string{labelFSEID, labelPDR, labelUeIP, labelDirection}, nil,
 		),
 	}
 }
@@ -170,9 +172,22 @@ func (col PfcpNodeCollector) Describe(ch chan<- *prometheus.Desc) {
 
 func (col PfcpNodeCollector) Collect(ch chan<- prometheus.Metric) {
 	if col.node.upf.enableFlowMeasure {
-		err := col.node.upf.SessionStats(&col, ch)
+		// With usage reporting on, the URR poller is the counters' only reader: a read
+		// clears them, and a scrape that read them would take bytes from the usage it
+		// bills. The series come from its last poll instead.
+		if col.node.usage != nil {
+			col.node.usage.collectSessionStats(&col, ch)
+			return
+		}
+
+		reader, ok := col.node.upf.datapath.(sessionStatsReader)
+		if !ok {
+			return
+		}
+
+		err := reader.SessionStats(&col, ch)
 		if err != nil {
-			logger.PfcpLog.Errorln(err)
+			logger.PfcpLog.Errorf("failed to collect session stats: %v", err)
 			return
 		}
 	}
@@ -186,6 +201,8 @@ func setupProm(mux *http.ServeMux, upf *upf, node *PFCPNode) (*upfCollector, *Pf
 
 	nc := NewPFCPNodeCollector(node)
 	if err := prometheus.Register(nc); err != nil {
+		prometheus.Unregister(uc)
+
 		return nil, nil, err
 	}
 

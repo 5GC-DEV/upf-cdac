@@ -5,14 +5,10 @@ package integration
 
 import (
 	"net"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/omec-project/pfcpsim/pkg/pfcpsim/session"
-	"github.com/omec-project/upf-epc/internal/p4constants"
-	"github.com/omec-project/upf-epc/pfcpiface"
-	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 )
@@ -27,17 +23,17 @@ func TestUPFBasedUeIPAllocation(t *testing.T) {
 			sliceID:      1,
 			nbAddress:    nodeBAddress,
 			upfN3Address: upfN3Address,
-			sdfFilter:    "permit out udp from any 80-80 to assigned",
+			sdfFilter:    sdfFilterUDP80,
 			ulTEID:       15,
 			dlTEID:       16,
 			QFI:          0x9,
 		},
-		expected: p4RtValues{
+		expected: ueSessionConfig{
 			// first IP address from pool configured in ue_ip_alloc.json
 			ueAddress: "10.250.0.1",
 			appFilter: appFilter{
 				proto:        0x11,
-				appIP:        net.ParseIP("0.0.0.0"),
+				appIP:        net.ParseIP(anyIPv4Address),
 				appPrefixLen: 0,
 				appPort: portRange{
 					80, 80,
@@ -64,6 +60,7 @@ func TestUPFBasedUeIPAllocation(t *testing.T) {
 				ie.NewSourceInterface(ie.SrcInterfaceCore),
 				// indicate UP to allocate UE IP Address
 				ie.NewUEIPAddress(0x10, "", "", 0, 0),
+				ie.NewNetworkInstance(UEDnn),
 				ie.NewSDFFilter(testcase.input.sdfFilter, "", "", "", 1),
 			),
 			ie.NewFARID(2),
@@ -84,118 +81,79 @@ func TestUPFBasedUeIPAllocation(t *testing.T) {
 	}
 
 	err := pfcpClient.SendSessionEstablishmentRequest(pdrs, fars, nil, nil)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("SendSessionEstablishmentRequest failed: %v", err)
+	}
 
 	resp, err := pfcpClient.PeekNextResponse()
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("PeekNextResponse failed: %v", err)
+	}
 
 	estResp, ok := resp.(*message.SessionEstablishmentResponse)
-	require.True(t, ok)
+	if !ok {
+		t.Fatalf("Expected SessionEstablishmentResponse, got %T", resp)
+	}
 
 	testcase.expected.pdrs = pdrs
 	testcase.expected.fars = fars
 
 	remoteSEID, err := estResp.UPFSEID.FSEID()
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Failed to get FSEID: %v", err)
+	}
 
 	// the PFCP response should contain exactly 1 Create PDR IE
-	require.Len(t, estResp.CreatedPDR, 1)
+	if len(estResp.CreatedPDR) != 1 {
+		t.Fatalf("Expected 1 CreatedPDR, got %d", len(estResp.CreatedPDR))
+	}
 
 	// verify if UE Address IE is provided and contains expected IP address
 	ueIPs, err := estResp.CreatedPDR[0].UEIPAddress()
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Failed to get UE IP Address: %v", err)
+	}
 
-	require.Equal(t, net.ParseIP(testcase.expected.ueAddress).To4(), ueIPs.IPv4Address.To4())
+	expectedIP := net.ParseIP(testcase.expected.ueAddress).To4()
+	actualIP := ueIPs.IPv4Address.To4()
+	if !expectedIP.Equal(actualIP) {
+		t.Fatalf("Expected UE IP %v, got %v", expectedIP, actualIP)
+	}
 
-	verifyEntries(t, testcase.input, testcase.expected, UEStateAttaching)
+	verifyEntries(t, testcase.expected)
 
 	// no need to send modification request, we can delete PFCP session
 
 	err = pfcpClient.SendSessionDeletionRequest(0, remoteSEID.SEID)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("SendSessionDeletionRequest failed: %v", err)
+	}
 
 	_, err = pfcpClient.PeekNextResponse()
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("PeekNextResponse after deletion failed: %v", err)
+	}
 
 	verifyNoEntries(t)
-}
-
-func TestDetectUP4Restart(t *testing.T) {
-	if !isDatapathUP4() {
-		t.Skipf("Skipping UP4-specific test for datapath: %s", os.Getenv(EnvDatapath))
-	}
-
-	run := func() {
-		// restart UP4, it will close P4Runtime channel between pfcpiface and mock-up4
-		MustStopMockUP4()
-		MustStartMockUP4()
-
-		// establish session, it forces pfcpiface to re-connect to UP4.
-		// Otherwise, we would need to wait about 2 minutes for pfcpiface to re-connect.
-		pfcpClient.EstablishSession([]*ie.IE{
-			session.NewPDRBuilder().MarkAsUplink().
-				WithMethod(session.Create).
-				WithID(1).
-				WithTEID(15).
-				WithN3Address(upfN3Address).
-				WithFARID(1).
-				AddQERID(1).BuildPDR(),
-			session.NewPDRBuilder().MarkAsDownlink().
-				WithMethod(session.Create).
-				WithID(2).
-				WithUEAddress(ueAddress).
-				WithFARID(2).
-				AddQERID(1).BuildPDR(),
-		}, []*ie.IE{
-			session.NewFARBuilder().
-				WithMethod(session.Create).WithID(1).WithDstInterface(ie.DstInterfaceCore).
-				WithAction(ActionForward).BuildFAR(),
-			session.NewFARBuilder().
-				WithMethod(session.Create).WithID(2).
-				WithDstInterface(ie.DstInterfaceAccess).
-				WithAction(ActionDrop).WithTEID(16).
-				WithDownlinkIP(nodeBAddress).BuildFAR(),
-		}, []*ie.IE{
-			session.NewQERBuilder().WithMethod(session.Create).WithID(1).
-				WithUplinkMBR(500000).
-				WithDownlinkMBR(500000).
-				WithUplinkGBR(0).
-				WithDownlinkGBR(0).Build(),
-		}, []*ie.IE{
-			session.NewURRBuilder().WithMethod(session.Create).WithID(1).
-				WithMeasurementMethod(1, 1, 1).WithReportingTrigger(session.ReportingTrigger{Flags: 1}).Build(),
-		})
-	}
-
-	t.Run("Do not clear on UP4 restart", func(t *testing.T) {
-		setup(t, ConfigDefault)
-		defer teardown(t)
-
-		run()
-		// do not clear state on UP4 restart means that interfaces will not be re-installed.
-		// The assumption is that the ONOS cluster preserves them, but BMv2 doesn't.
-		verifyNumberOfEntries(t, p4constants.TablePreQosPipeInterfaces, 0)
-	})
-
-	t.Run("Clear on UP4 restart", func(t *testing.T) {
-		setup(t, ConfigWipeOutOnUP4Restart)
-		defer teardown(t)
-
-		run()
-		// clear state on UP4 restart means that interfaces entries will be re-installed.
-		verifyNumberOfEntries(t, p4constants.TablePreQosPipeInterfaces, 2)
-	})
 }
 
 func TestPFCPHeartbeats(t *testing.T) {
 	setup(t, ConfigDefault)
 	defer teardown(t)
 
-	time.Sleep(time.Second * 10)
+	// The PFCP client does not answer heartbeat requests from the agent, so the
+	// client drives the exchange: each round trip must be answered by the agent.
+	for i := 0; i < 5; i++ {
+		if err := pfcpClient.SendAndRecvHeartbeat(); err != nil {
+			t.Fatalf("heartbeat %d was not answered: %v", i, err)
+		}
 
-	// Heartbeats interval is 5 seconds by default.
-	// If the association is alive after 10 seconds it means that PFCP Agent handles heartbeats properly.
-	require.True(t, pfcpClient.IsAssociationAlive())
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	if !pfcpClient.IsAssociationAlive() {
+		t.Fatal("Expected PFCP association to be alive after heartbeats")
+	}
 }
 
 func TestSingleUEAttachAndDetach(t *testing.T) {
@@ -210,15 +168,15 @@ func TestSingleUEAttachAndDetach(t *testing.T) {
 				nbAddress:    nodeBAddress,
 				ueAddress:    ueAddress,
 				upfN3Address: upfN3Address,
-				sdfFilter:    "permit out udp from any 80-80 to assigned",
+				sdfFilter:    sdfFilterUDP80,
 				ulTEID:       15,
 				dlTEID:       16,
 				QFI:          0x9,
 			},
-			expected: p4RtValues{
+			expected: ueSessionConfig{
 				appFilter: appFilter{
 					proto:        0x11,
-					appIP:        net.ParseIP("0.0.0.0"),
+					appIP:        net.ParseIP(anyIPv4Address),
 					appPrefixLen: 0,
 					appPort: portRange{
 						80, 80,
@@ -239,7 +197,7 @@ func TestSingleUEAttachAndDetach(t *testing.T) {
 				dlTEID:       16,
 				QFI:          0x9,
 			},
-			expected: p4RtValues{
+			expected: ueSessionConfig{
 				appFilter: appFilter{
 					proto:        0x11,
 					appIP:        net.ParseIP("192.168.1.1"),
@@ -263,7 +221,7 @@ func TestSingleUEAttachAndDetach(t *testing.T) {
 				dlTEID:       16,
 				QFI:          0x9,
 			},
-			expected: p4RtValues{
+			expected: ueSessionConfig{
 				// no application filtering rule expected
 				tc: 3,
 			},
@@ -288,10 +246,10 @@ func TestSingleUEAttachAndDetach(t *testing.T) {
 				appGBR:           30000,
 				appMBR:           50000,
 			},
-			expected: p4RtValues{
+			expected: ueSessionConfig{
 				appFilter: appFilter{
 					proto:        0x11,
-					appIP:        net.ParseIP("0.0.0.0"),
+					appIP:        net.ParseIP(anyIPv4Address),
 					appPrefixLen: 0,
 					appPort: portRange{
 						80, 80,
@@ -320,10 +278,10 @@ func TestSingleUEAttachAndDetach(t *testing.T) {
 				sessGBR:   300000,
 				sessMBR:   500000,
 			},
-			expected: p4RtValues{
+			expected: ueSessionConfig{
 				appFilter: appFilter{
 					proto:        0x11,
-					appIP:        net.ParseIP("0.0.0.0"),
+					appIP:        net.ParseIP(anyIPv4Address),
 					appPrefixLen: 0,
 					appPort: portRange{
 						80, 80,
@@ -352,10 +310,10 @@ func TestSingleUEAttachAndDetach(t *testing.T) {
 				appGBR:           30000,
 				appMBR:           50000,
 			},
-			expected: p4RtValues{
+			expected: ueSessionConfig{
 				appFilter: appFilter{
 					proto:        0x11,
-					appIP:        net.ParseIP("0.0.0.0"),
+					appIP:        net.ParseIP(anyIPv4Address),
 					appPrefixLen: 0,
 					appPort: portRange{
 						80, 80,
@@ -385,10 +343,10 @@ func TestSingleUEAttachAndDetach(t *testing.T) {
 				appMBR:           50000,
 				ulGateClosed:     true,
 			},
-			expected: p4RtValues{
+			expected: ueSessionConfig{
 				appFilter: appFilter{
 					proto:        0x11,
-					appIP:        net.ParseIP("0.0.0.0"),
+					appIP:        net.ParseIP(anyIPv4Address),
 					appPrefixLen: 0,
 					appPort: portRange{
 						80, 80,
@@ -418,10 +376,10 @@ func TestSingleUEAttachAndDetach(t *testing.T) {
 				appMBR:           50000,
 				dlGateClosed:     true,
 			},
-			expected: p4RtValues{
+			expected: ueSessionConfig{
 				appFilter: appFilter{
 					proto:        0x11,
-					appIP:        net.ParseIP("0.0.0.0"),
+					appIP:        net.ParseIP(anyIPv4Address),
 					appPrefixLen: 0,
 					appPort: portRange{
 						80, 80,
@@ -450,15 +408,15 @@ func TestUEBuffering(t *testing.T) {
 			nbAddress:    nodeBAddress,
 			ueAddress:    ueAddress,
 			upfN3Address: upfN3Address,
-			sdfFilter:    "permit out udp from any 80-80 to assigned",
+			sdfFilter:    sdfFilterUDP80,
 			ulTEID:       15,
 			dlTEID:       16,
 			QFI:          0x9,
 		},
-		expected: p4RtValues{
+		expected: ueSessionConfig{
 			appFilter: appFilter{
 				proto:        0x11,
-				appIP:        net.ParseIP("0.0.0.0"),
+				appIP:        net.ParseIP(anyIPv4Address),
 				appPrefixLen: 0,
 				appPort: portRange{
 					80, 80,
@@ -471,66 +429,6 @@ func TestUEBuffering(t *testing.T) {
 	testUEAttach(t, fillExpected(&tc))
 	testUEBuffer(t, fillExpected(&tc))
 	testUEDetach(t, fillExpected(&tc))
-}
-
-func TestSliceMeter(t *testing.T) {
-	setup(t, ConfigDefault)
-	defer teardown(t)
-
-	testCases := []testCase{
-		{
-			sliceConfig: &pfcpiface.NetworkSlice{
-				SliceName: "P4-UPF-1",
-				SliceQos: pfcpiface.SliceQos{
-					UplinkMbr:    20000,
-					UlBurstBytes: 10000,
-					DownlinkMbr:  10000,
-					DlBurstBytes: 10000,
-					BitrateUnit:  "Kbps",
-				},
-			},
-			expected: p4RtValues{
-				sliceMeter: &sliceMeter{
-					sliceID: 1,
-					TC:      3,
-					rate:    20000000,
-					burst:   10000,
-				},
-			},
-			desc: "Uplink rate higher",
-		},
-		{
-			sliceConfig: &pfcpiface.NetworkSlice{
-				SliceName: "P4-UPF-1",
-				SliceQos: pfcpiface.SliceQos{
-					UplinkMbr:    5000,
-					UlBurstBytes: 10000,
-					DownlinkMbr:  10000,
-					DlBurstBytes: 10000,
-					BitrateUnit:  "Kbps",
-				},
-			},
-			expected: p4RtValues{
-				sliceMeter: &sliceMeter{
-					sliceID: 1,
-					TC:      3,
-					rate:    10000000,
-					burst:   10000,
-				},
-			},
-			desc: "Downlink rate higher",
-		},
-	}
-
-	t.Run("No Slice Meters", func(t *testing.T) {
-		verifySliceMeter(t, p4RtValues{})
-	})
-
-	for _, tc := range testCases {
-		t.Run(tc.desc, func(t *testing.T) {
-			testSliceMeter(t, &tc)
-		})
-	}
 }
 
 func fillExpected(tc *testCase) *testCase {
@@ -621,19 +519,24 @@ func testUEAttach(t *testing.T, testcase *testCase) {
 	testcase.expected.pdrs = pdrs
 	testcase.expected.fars = fars
 	testcase.expected.qers = qers
-	require.NoErrorf(t, err, "failed to establish PFCP session")
+	if err != nil {
+		t.Fatalf("failed to establish PFCP session: %v", err)
+	}
 	testcase.session = sess
 
-	verifyEntries(t, testcase.input, testcase.expected, UEStateAttaching)
+	verifyEntries(t, testcase.expected)
 
-	pfcpClient.ModifySession(sess, nil, []*ie.IE{
+	err = pfcpClient.ModifySession(sess, nil, []*ie.IE{
 		session.NewFARBuilder().
 			WithMethod(session.Update).WithID(2).
 			WithAction(ActionForward).WithDstInterface(ie.DstInterfaceAccess).
 			WithTEID(testcase.input.dlTEID).WithDownlinkIP(testcase.input.nbAddress).BuildFAR(),
 	}, nil, nil)
+	if err != nil {
+		t.Fatalf("failed to modify PFCP session: %v", err)
+	}
 
-	verifyEntries(t, testcase.input, testcase.expected, UEStateAttached)
+	verifyEntries(t, testcase.expected)
 }
 
 func testUEBuffer(t *testing.T, testcase *testCase) {
@@ -647,9 +550,11 @@ func testUEBuffer(t *testing.T, testcase *testCase) {
 	}
 
 	err := pfcpClient.ModifySession(testcase.session, nil, fars, nil, nil)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
-	verifyEntries(t, testcase.input, testcase.expected, UEStateBuffering)
+	verifyEntries(t, testcase.expected)
 
 	// stop buffering
 	fars = []*ie.IE{
@@ -661,14 +566,18 @@ func testUEBuffer(t *testing.T, testcase *testCase) {
 	}
 
 	err = pfcpClient.ModifySession(testcase.session, nil, fars, nil, nil)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
-	verifyEntries(t, testcase.input, testcase.expected, UEStateAttached)
+	verifyEntries(t, testcase.expected)
 }
 
 func testUEDetach(t *testing.T, testcase *testCase) {
 	err := pfcpClient.DeleteSession(testcase.session)
-	require.NoErrorf(t, err, "failed to delete PFCP session")
+	if err != nil {
+		t.Fatalf("failed to delete PFCP session: %v", err)
+	}
 
 	verifyNoEntries(t)
 }
@@ -676,22 +585,367 @@ func testUEDetach(t *testing.T, testcase *testCase) {
 func testUEAttachDetach(t *testing.T, testcase *testCase) {
 	testUEAttach(t, testcase)
 	testUEDetach(t, testcase)
+}
 
-	if isDatapathUP4() {
-		// re-initialize counters so that we can verify if pfcp-agent clears them properly
-		mustInitCountersWithDummyValue()
+// A session whose rule the datapath refuses must not leave its UE address allocated.
+//
+// Parsing allocates the address (parse_pdr.go's LookupOrAllocIP) before any rule is
+// programmed, and only the deletion path releases it -- so a rejected establishment
+// used to lose one address for good, against a local SEID nobody presents again.
+//
+// The assertion is capacity, which is the only thing that distinguishes released from
+// leaked here. A release returns an address to the *back* of the free queue while
+// LookupOrAllocIP takes from the front, so "the next session gets the address the
+// refused one held" is false either way. With a pool of exactly two addresses, a
+// refusal that releases leaves room for two more sessions; one that leaks leaves room
+// for one.
+//
+// The refusal is the datapath's own: the fake declines the uplink PDR's add the way a
+// module whose table is full does, over a healthy RPC. The rule has to be one the agent
+// can translate -- one it cannot is refused while the request is parsed, which may be
+// before the downlink PDR has allocated anything -- so the address is allocated and the
+// downlink PDR programmed before the batch is refused, which the test checks first.
+func TestUeIPIsReleasedWhenTheDatapathRefusesTheSession(t *testing.T) {
+	setup(t, ConfigUPFBasedIPAllocationTinyPool)
+	defer teardown(t)
+
+	const (
+		refusedPDRID    = 1
+		allocatingPDRID = 2
+	)
+
+	// The datapath refuses the uplink PDR; the downlink one carries the CHOOSE flag that
+	// makes the UPF allocate an address.
+	allocatingDownlinkPDR := func() *ie.IE {
+		return ie.NewCreatePDR(
+			ie.NewPDRID(allocatingPDRID),
+			ie.NewPrecedence(0),
+			ie.NewPDI(
+				ie.NewSourceInterface(ie.SrcInterfaceCore),
+				ie.NewUEIPAddress(0x10, "", "", 0, 0),
+				ie.NewNetworkInstance(UEDnn),
+				ie.NewSDFFilter(sdfFilterUDP80, "", "", "", 1),
+			),
+			ie.NewFARID(2),
+			ie.NewQERID(2),
+		)
+	}
+
+	fars := []*ie.IE{
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(1).WithDstInterface(ie.DstInterfaceCore).
+			WithAction(ActionForward).BuildFAR(),
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(2).
+			WithDstInterface(ie.DstInterfaceAccess).
+			WithAction(ActionDrop).WithTEID(16).
+			WithDownlinkIP(nodeBAddress).BuildFAR(),
+	}
+
+	uplinkPDR := session.NewPDRBuilder().MarkAsUplink().
+		WithMethod(session.Create).WithID(refusedPDRID).WithTEID(15).
+		WithN3Address(upfN3Address).
+		WithSDFFilter(sdfFilterUDP80).
+		WithFARID(1).
+		AddQERID(1).BuildPDR()
+
+	establish := func(t *testing.T) (uint8, uint64) {
+		t.Helper()
+
+		pdrs := []*ie.IE{uplinkPDR, allocatingDownlinkPDR()}
+		if err := pfcpClient.SendSessionEstablishmentRequest(pdrs, fars, nil, nil); err != nil {
+			t.Fatalf("establishment request failed to send: %v", err)
+		}
+
+		resp, err := pfcpClient.PeekNextResponse()
+		if err != nil {
+			t.Fatalf("no response to the establishment: %v", err)
+		}
+
+		estResp, ok := resp.(*message.SessionEstablishmentResponse)
+		if !ok {
+			t.Fatalf("expected a SessionEstablishmentResponse, got %T", resp)
+		}
+
+		cause, err := estResp.Cause.Cause()
+		if err != nil {
+			t.Fatalf("the establishment carried no readable cause: %v", err)
+		}
+
+		// A rejected establishment carries no UP F-SEID.
+		var upfSEID uint64
+
+		if estResp.UPFSEID != nil {
+			fseid, err := estResp.UPFSEID.FSEID()
+			if err != nil {
+				t.Fatalf("the establishment carried an unreadable UP F-SEID: %v", err)
+			}
+
+			upfSEID = fseid.SEID
+		}
+
+		return cause, upfSEID
+	}
+
+	// The refused session takes one of the two addresses and must give it back.
+	bessFake.RefuseNextPdrAdd(refusedPDRID)
+
+	if cause, _ := establish(t); cause != ie.CauseRequestRejected {
+		t.Fatalf("a session whose rule the datapath refused was answered with cause %d, want CauseRequestRejected (%d)",
+			cause, ie.CauseRequestRejected)
+	}
+
+	// The refusal has to have come after the allocation, or there was nothing to
+	// release: the allocating PDR reached the datapath, which it does only with the
+	// address the UPF chose for it.
+	allocated := false
+
+	for _, p := range bessFake.PdrAddHistory() {
+		if p.PdrID == allocatingPDRID && p.IsDownlink() {
+			allocated = true
+		}
+	}
+
+	if !allocated {
+		t.Fatal("the allocating PDR never reached the datapath, so the refused session " +
+			"was refused before it allocated an address and this test proves nothing")
+	}
+
+	// It must also leave nothing of itself behind. The refused session is the only
+	// one so far, so an empty datapath means the rollback removed every rule the
+	// batch had programmed before it was refused.
+	verifyNoEntries(t)
+
+	// Both remaining establishments must find an address. Without the release the
+	// second has none, because the refused session is still holding one of the two.
+	seids := make([]uint64, 0, 2)
+
+	for i := 1; i <= 2; i++ {
+		cause, seid := establish(t)
+		if cause != ie.CauseRequestAccepted {
+			t.Fatalf("session %d of 2 after a refused one was answered with cause %d, want CauseRequestAccepted (%d); "+
+				"the refused session did not release its address",
+				i, cause, ie.CauseRequestAccepted)
+		}
+
+		seids = append(seids, seid)
+	}
+
+	for _, seid := range seids {
+		if err := pfcpClient.SendSessionDeletionRequest(0, seid); err != nil {
+			t.Fatalf("deletion request failed to send: %v", err)
+		}
+
+		if _, err := pfcpClient.PeekNextResponse(); err != nil {
+			t.Fatalf("no response to the deletion: %v", err)
+		}
+	}
+
+	verifyNoEntries(t)
+}
+
+// A modification is written to the datapath in the middle of the handler, and the
+// handler can still refuse the message afterwards -- the write itself can be rejected,
+// and so can a Remove naming a rule the session does not hold. The control plane is then
+// told the session is unchanged, so the datapath has to be put back to what it held.
+//
+// The refusal is the datapath's own, as in TestUeIPIsReleasedWhenTheDatapathRefusesTheSession:
+// the fake declines the Update PDR's add, while the Create PDR beside it in the same batch
+// is the rule this test reads back -- the batch programs the created rule and is then
+// rejected by the updated one. The refusal is for one add only, so the rollback's restore
+// of the updated rule is taken.
+func TestARefusedModificationRemovesTheRuleItCreated(t *testing.T) {
+	setup(t, ConfigDefault)
+	defer teardown(t)
+
+	const (
+		createdPDRID = 3
+		refusedPDRID = 1
+	)
+
+	uplinkPDR := func(method session.IEMethod, id uint16, teid uint32, filter string) *ie.IE {
+		return session.NewPDRBuilder().MarkAsUplink().
+			WithMethod(method).WithID(id).WithTEID(teid).
+			WithN3Address(upfN3Address).
+			WithSDFFilter(filter).
+			WithFARID(1).
+			AddQERID(1).BuildPDR()
+	}
+
+	pdrs := []*ie.IE{
+		uplinkPDR(session.Create, 1, 15, sdfFilterUDP80),
+		session.NewPDRBuilder().MarkAsDownlink().
+			WithMethod(session.Create).WithID(2).
+			WithUEAddress(ueAddress).
+			WithSDFFilter(sdfFilterUDP80).
+			WithFARID(2).
+			AddQERID(2).BuildPDR(),
+	}
+
+	fars := []*ie.IE{
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(1).
+			WithDstInterface(ie.DstInterfaceCore).
+			WithAction(ActionForward).BuildFAR(),
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(2).
+			WithDstInterface(ie.DstInterfaceAccess).
+			WithAction(ActionForward).WithTEID(16).
+			WithDownlinkIP(nodeBAddress).BuildFAR(),
+	}
+
+	qers := []*ie.IE{
+		session.NewQERBuilder().WithMethod(session.Create).WithID(1).
+			WithQFI(0x9).WithUplinkMBR(50000).WithDownlinkMBR(50000).Build(),
+		session.NewQERBuilder().WithMethod(session.Create).WithID(2).
+			WithQFI(0x9).WithUplinkMBR(50000).WithDownlinkMBR(50000).Build(),
+	}
+
+	sess, err := pfcpClient.EstablishSession(pdrs, fars, qers, nil)
+	if err != nil {
+		t.Fatalf("failed to establish PFCP session: %v", err)
+	}
+
+	// A Create the datapath accepts, beside an Update it refuses. Both are carried in
+	// the Update PDR argument because that is all the simulator offers; each IE names
+	// its own type on the wire, so the UPF reads them as what they are.
+	bessFake.RefuseNextPdrAdd(refusedPDRID)
+
+	err = pfcpClient.ModifySession(sess, []*ie.IE{
+		uplinkPDR(session.Create, createdPDRID, 17, sdfFilterUDP80),
+		uplinkPDR(session.Update, refusedPDRID, 15, sdfFilterUDP80),
+	}, nil, nil, nil)
+	if err == nil {
+		t.Fatal("the modification was accepted, so this test proves nothing")
+	}
+
+	// The created rule has to have been programmed, or there was nothing to roll back.
+	programmed := false
+
+	for _, p := range bessFake.PdrAddHistory() {
+		if p.PdrID == createdPDRID {
+			programmed = true
+		}
+	}
+
+	if !programmed {
+		t.Fatalf("PDR %d never reached the datapath, so the modification was refused before "+
+			"it was written and this test proves nothing", createdPDRID)
+	}
+
+	if _, created := bessFake.GetPdrTableEntries()[createdPDRID]; created {
+		t.Fatalf("PDR %d is in the datapath after the modification that created it was "+
+			"refused; the session does not describe it, so nothing will ever remove it",
+			createdPDRID)
+	}
+
+	if got := len(bessFake.GetPdrTableEntries()); got != len(pdrs) {
+		t.Fatalf("the datapath holds %d PDRs after a refused modification, expected the "+
+			"%d the session had", got, len(pdrs))
 	}
 }
 
-func testSliceMeter(t *testing.T, testcase *testCase) {
-	if isDatapathUP4() {
-		err := PushSliceMeterConfig(*testcase.sliceConfig)
-		if err != nil {
-			t.Error("Error when pushing slice meter config via REST APIs", err)
-		}
+// The FAR table does not hold the PFCP Apply Action. addFAR passes it through
+// setActionValue first, which turns it into the gate farLookup switches on, so anything
+// reading a FAR back out of the datapath has to decode that and not the PFCP bits. This
+// pins the two against each other: the session names the actions, the datapath is asked
+// for them by the real agent, and what comes back has to agree.
+func TestAFarReadsBackWithTheActionTheSessionGaveIt(t *testing.T) {
+	setup(t, ConfigDefault)
+	defer teardown(t)
 
-		verifySliceMeter(t, testcase.expected)
-	} else {
-		t.Skip("TODO: implement slice meter test for BESS")
+	const (
+		forwardingFARID = 1
+		droppingFARID   = 2
+		downlinkFARID   = 3
+		bufferingFARID  = 4
+	)
+
+	pdrs := []*ie.IE{
+		session.NewPDRBuilder().MarkAsUplink().
+			WithMethod(session.Create).WithID(1).WithTEID(15).
+			WithN3Address(upfN3Address).
+			WithSDFFilter(sdfFilterUDP80).
+			WithFARID(forwardingFARID).
+			AddQERID(1).BuildPDR(),
+		session.NewPDRBuilder().MarkAsDownlink().
+			WithMethod(session.Create).WithID(2).
+			WithUEAddress(ueAddress).
+			WithSDFFilter(sdfFilterUDP80).
+			WithFARID(droppingFARID).
+			AddQERID(2).BuildPDR(),
+	}
+
+	fars := []*ie.IE{
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(forwardingFARID).
+			WithDstInterface(ie.DstInterfaceCore).
+			WithAction(ActionForward).BuildFAR(),
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(droppingFARID).
+			WithDstInterface(ie.DstInterfaceAccess).
+			WithAction(ActionDrop).WithTEID(16).
+			WithDownlinkIP(nodeBAddress).BuildFAR(),
+		// The other two gate values. Forwarding to the access side is a different gate
+		// from forwarding to the core, and buffering shares its gate with notifying.
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(downlinkFARID).
+			WithDstInterface(ie.DstInterfaceAccess).
+			WithAction(ActionForward).WithTEID(17).
+			WithDownlinkIP(nodeBAddress).BuildFAR(),
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(bufferingFARID).
+			WithDstInterface(ie.DstInterfaceAccess).
+			WithAction(ActionBuffer | ActionNotify).BuildFAR(),
+	}
+
+	qers := []*ie.IE{
+		session.NewQERBuilder().WithMethod(session.Create).WithID(1).
+			WithQFI(0x9).WithUplinkMBR(50000).WithDownlinkMBR(50000).Build(),
+		session.NewQERBuilder().WithMethod(session.Create).WithID(2).
+			WithQFI(0x9).WithUplinkMBR(50000).WithDownlinkMBR(50000).Build(),
+	}
+
+	if _, err := pfcpClient.EstablishSession(pdrs, fars, qers, nil); err != nil {
+		t.Fatalf("failed to establish PFCP session: %v", err)
+	}
+
+	entries := bessFake.GetFarTableEntries()
+
+	forwarding, ok := entries[forwardingFARID]
+	if !ok {
+		t.Fatalf("FAR %d is not in the datapath", forwardingFARID)
+	}
+
+	if !forwarding.Forwards() || forwarding.Drops() || forwarding.Buffers() {
+		t.Errorf("the FAR the session told to forward reads back as %v", forwarding)
+	}
+
+	dropping, ok := entries[droppingFARID]
+	if !ok {
+		t.Fatalf("FAR %d is not in the datapath", droppingFARID)
+	}
+
+	if !dropping.Drops() || dropping.Forwards() || dropping.Buffers() {
+		t.Errorf("the FAR the session told to drop reads back as %v", dropping)
+	}
+
+	downlink, ok := entries[downlinkFARID]
+	if !ok {
+		t.Fatalf("FAR %d is not in the datapath", downlinkFARID)
+	}
+
+	if !downlink.Forwards() || downlink.Drops() || downlink.Buffers() {
+		t.Errorf("the FAR the session told to forward to the access side reads back as %v",
+			downlink)
+	}
+
+	buffering, ok := entries[bufferingFARID]
+	if !ok {
+		t.Fatalf("FAR %d is not in the datapath", bufferingFARID)
+	}
+
+	if !buffering.Buffers() || buffering.Forwards() || buffering.Drops() {
+		t.Errorf("the FAR the session told to buffer reads back as %v", buffering)
 	}
 }

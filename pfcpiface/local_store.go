@@ -23,13 +23,13 @@ func NewInMemoryStore() *InMemoryStore {
 func (i *InMemoryStore) GetAllSessions() []PFCPSession {
 	sessions := make([]PFCPSession, 0)
 
-	i.sessions.Range(func(key, value interface{}) bool {
+	i.sessions.Range(func(key, value any) bool {
 		v := value.(PFCPSession)
 		sessions = append(sessions, v)
 		return true
 	})
 
-	logger.PfcpLog.With("sessions", sessions).Debugln("got all PFCP sessions from local store")
+	logger.PfcpLog.Debugw("got all PFCP sessions from local store", "sessions", sessions)
 
 	return sessions
 }
@@ -41,7 +41,7 @@ func (i *InMemoryStore) PutSession(session PFCPSession) error {
 
 	i.sessions.Store(session.localSEID, session)
 
-	logger.PfcpLog.With("session", session).Debugln("saved PFCP sessions to local store")
+	logger.PfcpLog.Debugw("saved PFCP sessions to local store", "session", session)
 
 	return nil
 }
@@ -55,12 +55,12 @@ func (i *InMemoryStore) DeleteSession(fseid uint64) error {
 }
 
 func (i *InMemoryStore) DeleteAllSessions() bool {
-	i.sessions.Range(func(key, value interface{}) bool {
+	i.sessions.Range(func(key, value any) bool {
 		i.sessions.Delete(key)
 		return true
 	})
 
-	logger.P4Log.Debugln("all PFCP sessions removed from local store")
+	logger.PfcpLog.Debugln("all PFCP sessions removed from local store")
 
 	return true
 }
@@ -76,7 +76,7 @@ func (i *InMemoryStore) GetSession(fseid uint64) (PFCPSession, bool) {
 		return PFCPSession{}, false
 	}
 
-	logger.PfcpLog.With("session", session).Debugln("Got PFCP session from local store")
+	logger.PfcpLog.Debugw("Got PFCP session from local store", "session", session)
 
 	return session, ok
 }

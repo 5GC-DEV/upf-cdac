@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2020 Intel Corporation
+// Copyright (C) 2020-Present Intel Corporation
 
 package pfcpiface
 
 import (
+	"context"
+	"fmt"
 	"net"
+	"os"
+	"strings"
 	"time"
 
-	"github.com/Showmax/go-fqdn"
 	"github.com/omec-project/upf-epc/logger"
 )
 
@@ -41,14 +44,13 @@ type upf struct {
 	enableGtpuMonitor bool
 	accessIface       string
 	coreIface         string
-	ippoolCidr        string
 	n4addr            string
 	accessIP          net.IP
 	coreIP            net.IP
 	nodeID            string
-	ippool            *IPPool
+	ippool            *IPPools
 	peers             []string
-	dnn               []string
+	dnn               string
 	reportNotifyChan  chan uint64
 	sliceInfo         *SliceInfo
 	readTimeout       time.Duration
@@ -59,6 +61,11 @@ type upf struct {
 	respTimeout   time.Duration
 	enableHBTimer bool
 	hbInterval    time.Duration
+
+	// enableUsageReporting turns on URR usage measurement and reporting, polled every
+	// urrPollInterval.
+	enableUsageReporting bool
+	urrPollInterval      time.Duration
 }
 
 // to be replaced with go-pfcp structs
@@ -91,39 +98,111 @@ func (u *upf) addSliceInfo(sliceInfo *SliceInfo) error {
 	return u.AddSliceInfo(sliceInfo)
 }
 
-func NewUPF(conf *Conf, fp datapath) *upf {
-	var (
-		err    error
-		nodeID string
-		hosts  []string
-	)
+func fqdnHostname() (string, error) {
+	hostname, err := os.Hostname()
+	if err != nil {
+		return "", err
+	}
 
-	nodeID = conf.CPIface.NodeID
+	// if hostname is already FQDN, return it
+	if strings.Contains(hostname, ".") {
+		return hostname, nil
+	}
+
+	// try to get FQDN via reverse DNS lookup
+	addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), hostname)
+	if err != nil {
+		logger.PfcpLog.Warnf("failed to get fqdn for %s: %+v", hostname, err)
+		return hostname, nil // fallback to short hostname
+	}
+
+	for _, addr := range addrs {
+		names, err := net.DefaultResolver.LookupAddr(context.Background(), addr.String())
+		if err != nil || len(names) == 0 {
+			continue
+		}
+
+		// return the first FQDN found
+		fqdn := strings.TrimSuffix(names[0], ".")
+		if strings.Contains(fqdn, ".") {
+			return fqdn, nil
+		}
+	}
+
+	return hostname, nil // fallback to short hostname
+}
+
+// hostResolver is the part of net.Resolver that NewUPF uses, so tests can
+// replace it.
+type hostResolver interface {
+	LookupHost(ctx context.Context, host string) ([]string, error)
+}
+
+// The node ID lookup is retried because a single failed DNS lookup at start,
+// common while a pod's network comes up, used to exit the agent and put it in
+// a restart loop. Variables so tests can shorten them.
+var (
+	nodeIDResolver     hostResolver = net.DefaultResolver
+	nodeIDLookupTries               = 10
+	nodeIDLookupPeriod              = 3 * time.Second
+)
+
+// resolveNodeID resolves the node ID to an address, retrying a failed lookup
+// up to nodeIDLookupTries times, nodeIDLookupPeriod apart.
+func resolveNodeID(ctx context.Context, nodeID string) (string, error) {
+	var err error
+
+	for try := 1; ; try++ {
+		var hosts []string
+
+		hosts, err = nodeIDResolver.LookupHost(ctx, nodeID)
+		if err == nil && len(hosts) > 0 {
+			return hosts[0], nil
+		}
+
+		if err == nil {
+			err = fmt.Errorf("no addresses for %s", nodeID)
+		}
+
+		if try >= nodeIDLookupTries {
+			break
+		}
+
+		logger.PfcpLog.Warnf("resolving node ID %s (try %d of %d): %v; retrying in %v",
+			nodeID, try, nodeIDLookupTries, err, nodeIDLookupPeriod)
+
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(nodeIDLookupPeriod):
+		}
+	}
+
+	return "", fmt.Errorf("resolving node ID %s: %w", nodeID, err)
+}
+
+func NewUPF(conf *Conf, fp datapath) (*upf, error) {
+	var err error
+
+	// LoadConfigFile has already migrated a configuration read from disk; one built in
+	// code may still carry the legacy ue_ip_pool.
+	if err = migrateLegacyUEIPPool(conf); err != nil {
+		return nil, err
+	}
+
+	nodeID := conf.CPIface.NodeID
 	if conf.CPIface.UseFQDN && nodeID == "" {
-		nodeID, err = fqdn.FqdnHostname()
+		nodeID, err = fqdnHostname()
 		if err != nil {
-			logger.PfcpLog.Fatalln("unable to get hostname", err)
+			return nil, fmt.Errorf("getting hostname: %w", err)
 		}
 	}
 
 	// TODO: Delete this once CI config is fixed
 	if nodeID != "" {
-		hosts, err = net.LookupHost(nodeID)
+		nodeID, err = resolveNodeID(context.Background(), nodeID)
 		if err != nil {
-			logger.PfcpLog.Fatalln("unable to resolve hostname", nodeID, err)
-		}
-
-		nodeID = hosts[0]
-	}
-
-	var dnns []string
-	var ippoolCidr string
-
-	// Extract DNN names and UEIPPool from the new DnnList structure
-	for _, dnnInfo := range conf.CPIface.DnnList {
-		dnns = append(dnns, dnnInfo.DNN)
-		if ippoolCidr == "" {
-			ippoolCidr = dnnInfo.UEIPPool
+			return nil, err
 		}
 	}
 
@@ -134,18 +213,38 @@ func NewUPF(conf *Conf, fp datapath) *upf {
 		enableGtpuMonitor: conf.EnableGtpuPathMonitoring,
 		accessIface:       conf.AccessIface.IfName,
 		coreIface:         conf.CoreIface.IfName,
-		ippoolCidr:        ippoolCidr,
 		nodeID:            nodeID,
 		datapath:          fp,
-		dnn:               dnns,
+		dnn:               conf.CPIface.Dnn,
 		peers:             conf.CPIface.Peers,
 		reportNotifyChan:  make(chan uint64, 1024),
 		maxReqRetries:     conf.MaxReqRetries,
 		enableHBTimer:     conf.EnableHBTimer,
 		readTimeout:       time.Second * time.Duration(conf.ReadTimeout),
+		fteidGenerator:    NewFTEIDGenerator(),
 		n4addr:            conf.N4Addr,
+
+		enableUsageReporting: conf.EnableUsageReporting,
+		urrPollInterval:      urrPollIntervalDefault,
 	}
 
+	if err := setupPeersAndInterfaces(u, conf); err != nil {
+		return nil, err
+	}
+
+	if err := initTimersAndIPPool(u, conf); err != nil {
+		return nil, err
+	}
+
+	if err := u.SetUpfInfo(u, conf); err != nil {
+		return nil, fmt.Errorf("setting up the datapath: %w", err)
+	}
+
+	return u, nil
+}
+
+func setupPeersAndInterfaces(u *upf, conf *Conf) error {
+	var err error
 	if len(conf.CPIface.Peers) > 0 {
 		u.peers = make([]string, len(conf.CPIface.Peers))
 		nc := copy(u.peers, conf.CPIface.Peers)
@@ -155,42 +254,49 @@ func NewUPF(conf *Conf, fp datapath) *upf {
 		}
 	}
 
-	if !conf.EnableP4rt {
-		u.accessIP, err = GetUnicastAddressFromInterface(conf.AccessIface.IfName)
-		if err != nil {
-			logger.PfcpLog.Errorln(err)
-			return nil
-		}
-
-		u.coreIP, err = GetUnicastAddressFromInterface(conf.CoreIface.IfName)
-		if err != nil {
-			logger.PfcpLog.Errorln(err)
-			return nil
-		}
+	u.accessIP, err = GetUnicastAddressFromInterface(conf.AccessIface.IfName)
+	if err != nil {
+		return fmt.Errorf("getting unicast address for access interface %q: %w", conf.AccessIface.IfName, err)
 	}
+
+	u.coreIP, err = GetUnicastAddressFromInterface(conf.CoreIface.IfName)
+	if err != nil {
+		return fmt.Errorf("getting unicast address for core interface %q: %w", conf.CoreIface.IfName, err)
+	}
+
+	return nil
+}
+
+func initTimersAndIPPool(u *upf, conf *Conf) error {
+	var err error
 
 	u.respTimeout, err = time.ParseDuration(conf.RespTimeout)
 	if err != nil {
-		logger.PfcpLog.Fatalln("unable to parse resp_timeout")
+		return fmt.Errorf("parsing resp_timeout %q: %w", conf.RespTimeout, err)
 	}
 
 	if u.enableHBTimer {
 		if conf.HeartBeatInterval != "" {
 			u.hbInterval, err = time.ParseDuration(conf.HeartBeatInterval)
 			if err != nil {
-				logger.PfcpLog.Fatalln("unable to parse heart_beat_interval")
+				return fmt.Errorf("parsing heart_beat_interval %q: %w", conf.HeartBeatInterval, err)
 			}
 		}
 	}
 
-	if u.enableUeIPAlloc {
-		u.ippool, err = NewIPPool(u.ippoolCidr)
+	if conf.EnableUsageReporting && conf.URRPollInterval != "" {
+		u.urrPollInterval, err = time.ParseDuration(conf.URRPollInterval)
 		if err != nil {
-			logger.PfcpLog.Fatalln("ip pool init failed", err)
+			return fmt.Errorf("parsing urr_poll_interval %q: %w", conf.URRPollInterval, err)
 		}
 	}
 
-	u.SetUpfInfo(u, conf)
+	if u.enableUeIPAlloc {
+		u.ippool, err = newIPPoolsFromConf(conf.CPIface)
+		if err != nil {
+			return fmt.Errorf("initializing the IP pool for DNN pools %v: %w", conf.CPIface.UEIPPools, err)
+		}
+	}
 
-	return u
+	return nil
 }

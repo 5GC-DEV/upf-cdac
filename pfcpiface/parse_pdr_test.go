@@ -9,9 +9,12 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"github.com/wmnsk/go-pfcp/ie"
+)
+
+const (
+	ipAddrPrimary   = "17.0.0.1"
+	ipAddrSecondary = "192.168.1.1"
 )
 
 type pdrTestCase struct {
@@ -119,12 +122,19 @@ func Test_parsePDR(t *testing.T) {
 				flowDescs: nil,
 			}
 			mockPDR := &pdr{}
-			mockIPPool, _ := NewIPPool("10.0.0.0")
+			mockIPPool, err := NewIPPool("10.0.0.0/24")
+			if err != nil {
+				t.Fatalf("failed to create IP pool: %v", err)
+			}
 
-			err := mockPDR.parsePDR(scenario.input, FSEID, mockMapPFD, mockIPPool)
-			require.NoError(t, err)
+			err = mockPDR.parsePDR(scenario.input, FSEID, mockMapPFD, singlePool(mockIPPool))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
-			assert.Equal(t, mockPDR, scenario.expected)
+			if !reflect.DeepEqual(mockPDR, scenario.expected) {
+				t.Errorf("expected %+v, got %+v", scenario.expected, mockPDR)
+			}
 		})
 	}
 }
@@ -158,12 +168,19 @@ func TestParsePDRShouldError(t *testing.T) {
 				flowDescs: nil,
 			}
 			mockPDR := &pdr{}
-			mockIPPool, _ := NewIPPool("10.0.0.0")
+			mockIPPool, err := NewIPPool("10.0.0.0/24")
+			if err != nil {
+				t.Fatalf("failed to create IP pool: %v", err)
+			}
 
-			err := mockPDR.parsePDR(scenario.input, FSEID, mockMapPFD, mockIPPool)
-			require.Error(t, err)
+			err = mockPDR.parsePDR(scenario.input, FSEID, mockMapPFD, singlePool(mockIPPool))
+			if err == nil {
+				t.Fatal("expected an error, but got nil")
+			}
 
-			assert.Equal(t, scenario.expected, mockPDR)
+			if !reflect.DeepEqual(mockPDR, scenario.expected) {
+				t.Errorf("expected %+v, got %+v", scenario.expected, mockPDR)
+			}
 		})
 	}
 }
@@ -180,7 +197,8 @@ func TestCreatePortRangeCartesianProduct(t *testing.T) {
 		want    []portRangeTernaryCartesianProduct
 		wantErr bool
 	}{
-		{name: "exact ranges",
+		{
+			name: "exact ranges",
 			args: args{src: newExactMatchPortRange(5000), dst: newExactMatchPortRange(80)},
 			want: []portRangeTernaryCartesianProduct{{
 				srcPort: 5000,
@@ -188,8 +206,10 @@ func TestCreatePortRangeCartesianProduct(t *testing.T) {
 				dstPort: 80,
 				dstMask: math.MaxUint16,
 			}},
-			wantErr: false},
-		{name: "wildcard dst range",
+			wantErr: false,
+		},
+		{
+			name: "wildcard dst range",
 			args: args{src: newExactMatchPortRange(10), dst: newWildcardPortRange()},
 			want: []portRangeTernaryCartesianProduct{{
 				srcPort: 10,
@@ -197,8 +217,10 @@ func TestCreatePortRangeCartesianProduct(t *testing.T) {
 				dstPort: 0,
 				dstMask: 0,
 			}},
-			wantErr: false},
-		{name: "true range src range",
+			wantErr: false,
+		},
+		{
+			name: "true range src range",
 			args: args{src: newRangeMatchPortRange(1, 3), dst: newExactMatchPortRange(80)},
 			want: []portRangeTernaryCartesianProduct{
 				{
@@ -218,12 +240,16 @@ func TestCreatePortRangeCartesianProduct(t *testing.T) {
 					srcMask: 0xffff,
 					dstPort: 80,
 					dstMask: math.MaxUint16,
-				}},
-			wantErr: false},
-		{name: "invalid double range",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name:    "invalid double range",
 			args:    args{src: newRangeMatchPortRange(10, 20), dst: newRangeMatchPortRange(80, 85)},
 			want:    nil,
-			wantErr: true},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -244,7 +270,9 @@ func TestCreatePortRangeCartesianProduct(t *testing.T) {
 
 func Test_defaultPortRange(t *testing.T) {
 	t.Run("default constructed is wildcard", func(t *testing.T) {
-		assert.True(t, portRange{}.isWildcardMatch(), "default portRange is wildcard")
+		if !(portRange{}.isWildcardMatch()) {
+			t.Error("default portRange is wildcard")
+		}
 	})
 }
 
@@ -369,7 +397,8 @@ func Test_portRange_asComplexTernaryMatches(t *testing.T) {
 		wantErr  bool
 		want     []portRangeTernaryRule
 	}{
-		{name: "Exact match port range",
+		{
+			name: "Exact match port range",
 			pr: portRange{
 				low:  8888,
 				high: 8888,
@@ -377,8 +406,10 @@ func Test_portRange_asComplexTernaryMatches(t *testing.T) {
 			want: []portRangeTernaryRule{
 				{port: 8888, mask: 0xffff},
 			},
-			wantErr: false},
-		{name: "wildcard port range",
+			wantErr: false,
+		},
+		{
+			name: "wildcard port range",
 			pr: portRange{
 				low:  0,
 				high: math.MaxUint16,
@@ -386,8 +417,10 @@ func Test_portRange_asComplexTernaryMatches(t *testing.T) {
 			want: []portRangeTernaryRule{
 				{port: 0, mask: 0},
 			},
-			wantErr: false},
-		{name: "Simplest port range",
+			wantErr: false,
+		},
+		{
+			name: "Simplest port range",
 			pr: portRange{
 				low:  0b0, // 0
 				high: 0b1, // 1
@@ -395,8 +428,10 @@ func Test_portRange_asComplexTernaryMatches(t *testing.T) {
 			//want: []portRangeTernaryRule{
 			//	{port: 0b0, mask: 0xfffe},
 			//},
-			wantErr: false},
-		{name: "Simplest port range2",
+			wantErr: false,
+		},
+		{
+			name: "Simplest port range2",
 			pr: portRange{
 				low:  0b01, // 1
 				high: 0b10, // 2
@@ -405,8 +440,10 @@ func Test_portRange_asComplexTernaryMatches(t *testing.T) {
 			//	{port: 0b01, mask: 0xffff},
 			//	{port: 0b10, mask: 0xffff},
 			//},
-			wantErr: false},
-		{name: "Trivial ternary port range",
+			wantErr: false,
+		},
+		{
+			name: "Trivial ternary port range",
 			pr: portRange{
 				low:  0x0100, // 256
 				high: 0x01ff, // 511
@@ -415,8 +452,10 @@ func Test_portRange_asComplexTernaryMatches(t *testing.T) {
 			//want: []portRangeTernaryRule{
 			//	{port: 0x0100, mask: 0xff00},
 			//},
-			wantErr: false},
-		{name: "one to three range",
+			wantErr: false,
+		},
+		{
+			name: "one to three range",
 			pr: portRange{
 				low:  0b01, // 1
 				high: 0b11, // 3
@@ -425,33 +464,42 @@ func Test_portRange_asComplexTernaryMatches(t *testing.T) {
 			//	{port: 0b01, mask: 0xffff},
 			//	{port: 0b10, mask: 0xfffe},
 			//},
-			wantErr: false},
-		{name: "True port range",
+			wantErr: false,
+		},
+		{
+			name: "True port range",
 			pr: portRange{
 				low:  0b00010, //  2
 				high: 0b11101, // 29
 			},
-			wantErr: false},
-		{name: "Worst case port range",
+			wantErr: false,
+		},
+		{
+			name: "Worst case port range",
 			pr: portRange{
 				low:  1,
 				high: 65534,
 			},
 			strategy: Ternary,
-			wantErr:  false},
-		{name: "low port filter",
+			wantErr:  false,
+		},
+		{
+			name: "low port filter",
 			pr: portRange{
 				low:  0,
 				high: 1023,
 			},
 			strategy: Ternary,
-			wantErr:  false},
-		{name: "some small app filter",
+			wantErr:  false,
+		},
+		{
+			name: "some small app filter",
 			pr: portRange{
 				low:  8080,
 				high: 8084,
 			},
-			wantErr: false},
+			wantErr: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(
@@ -546,7 +594,7 @@ func Test_portRange_Width(t *testing.T) {
 }
 
 func Test_pdr_parseSDFFilter(t *testing.T) {
-	ueAddress := "17.0.0.1"
+	ueAddress := ipAddrPrimary
 
 	newFilter := func(flowDesc string) *ie.IE {
 		return ie.NewSDFFilter(flowDesc, "", "", "", 1)
@@ -564,7 +612,7 @@ func Test_pdr_parseSDFFilter(t *testing.T) {
 			sdfIE:     newFilter("permit out udp from 192.168.1.1/32 to assigned 80-400"),
 			direction: core,
 			wantAppFilter: applicationFilter{
-				srcIP:        ip2int(net.ParseIP("192.168.1.1")),
+				srcIP:        ip2int(net.ParseIP(ipAddrSecondary)),
 				dstIP:        ip2int(net.ParseIP(ueAddress)),
 				srcPortRange: newRangeMatchPortRange(80, 400),
 				dstPortRange: newWildcardPortRange(),
@@ -581,7 +629,7 @@ func Test_pdr_parseSDFFilter(t *testing.T) {
 			direction: access,
 			wantAppFilter: applicationFilter{
 				srcIP:        ip2int(net.ParseIP(ueAddress)),
-				dstIP:        ip2int(net.ParseIP("192.168.1.1")),
+				dstIP:        ip2int(net.ParseIP(ipAddrSecondary)),
 				srcPortRange: newWildcardPortRange(),
 				dstPortRange: newRangeMatchPortRange(80, 400),
 				proto:        17,
@@ -596,7 +644,7 @@ func Test_pdr_parseSDFFilter(t *testing.T) {
 			sdfIE:     newFilter("permit out udp from 192.168.1.1/32 80-400 to assigned"),
 			direction: core,
 			wantAppFilter: applicationFilter{
-				srcIP:        ip2int(net.ParseIP("192.168.1.1")),
+				srcIP:        ip2int(net.ParseIP(ipAddrSecondary)),
 				dstIP:        ip2int(net.ParseIP(ueAddress)),
 				srcPortRange: newRangeMatchPortRange(80, 400),
 				dstPortRange: newWildcardPortRange(),
@@ -613,7 +661,7 @@ func Test_pdr_parseSDFFilter(t *testing.T) {
 			direction: access,
 			wantAppFilter: applicationFilter{
 				srcIP:        ip2int(net.ParseIP(ueAddress)),
-				dstIP:        ip2int(net.ParseIP("192.168.1.1")),
+				dstIP:        ip2int(net.ParseIP(ipAddrSecondary)),
 				srcPortRange: newWildcardPortRange(),
 				dstPortRange: newRangeMatchPortRange(80, 400),
 				proto:        17,
@@ -633,11 +681,16 @@ func Test_pdr_parseSDFFilter(t *testing.T) {
 			sdfIE:   newFilter(""),
 			wantErr: true,
 		},
+		{
+			name:    "truncated flow description",
+			sdfIE:   ie.New(ie.SDFFilter, []byte{0x01, 0x00, 0x00, 0x24, 'a'}),
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := &pdr{
-				ueAddress: ip2int(net.ParseIP("17.0.0.1")),
+				ueAddress: ip2int(net.ParseIP(ipAddrPrimary)),
 				srcIface:  tt.direction,
 			}
 			if err := p.parseSDFFilter(tt.sdfIE); (err != nil) != tt.wantErr {
@@ -645,19 +698,21 @@ func Test_pdr_parseSDFFilter(t *testing.T) {
 			}
 
 			if !tt.wantErr {
-				require.Equal(t, tt.wantAppFilter, p.appFilter)
+				if !reflect.DeepEqual(tt.wantAppFilter, p.appFilter) {
+					t.Fatalf("expected %+v, got %+v", tt.wantAppFilter, p.appFilter)
+				}
 			}
 		})
 	}
 }
 
 func Test_pdr_parsePDI(t *testing.T) {
-	ueAddress := "17.0.0.1"
+	ueAddress := ipAddrPrimary
 
 	type args struct {
 		pdiIEs  []*ie.IE
 		appPFDs map[string]appPFD
-		ippool  *IPPool
+		ippool  *IPPools
 	}
 
 	tests := []struct {
@@ -715,8 +770,108 @@ func Test_pdr_parsePDI(t *testing.T) {
 			}
 
 			if !tt.wantErr {
-				require.Equal(t, tt.wantPDR, p)
+				if !reflect.DeepEqual(tt.wantPDR, p) {
+					t.Fatalf("expected %+v, got %+v", tt.wantPDR, p)
+				}
 			}
 		})
+	}
+}
+
+// A rule's datapath entry is chosen by the fields delPDR builds its delete key from, and
+// by nothing else. These walk that key field by field, so a field added to the key
+// without being added to the comparison is a failing test rather than a rule the rollback
+// quietly decides has not moved.
+
+func keyedPDR() pdr {
+	return pdr{
+		srcIface:         core,
+		srcIfaceMask:     0xff,
+		tunnelIP4Dst:     0x0a000001,
+		tunnelIP4DstMask: 0xffffffff,
+		tunnelTEID:       0x10,
+		tunnelTEIDMask:   0xffffffff,
+		appFilter: applicationFilter{
+			srcIP:        0x0a000002,
+			srcIPMask:    0xffffffff,
+			dstIP:        0x0a000003,
+			dstIPMask:    0xffffffff,
+			proto:        17,
+			protoMask:    0xff,
+			srcPortRange: newRangeMatchPortRange(100, 200),
+			dstPortRange: newExactMatchPortRange(80),
+		},
+	}
+}
+
+func TestAPdrMovesWhenAKeyFieldChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*pdr)
+	}{
+		{"source interface", func(p *pdr) { p.srcIface = access }},
+		{"source interface mask", func(p *pdr) { p.srcIfaceMask = 0 }},
+		{"tunnel destination", func(p *pdr) { p.tunnelIP4Dst++ }},
+		{"tunnel destination mask", func(p *pdr) { p.tunnelIP4DstMask = 0 }},
+		{"tunnel TEID", func(p *pdr) { p.tunnelTEID++ }},
+		{"tunnel TEID mask", func(p *pdr) { p.tunnelTEIDMask = 0 }},
+		{"source address", func(p *pdr) { p.appFilter.srcIP++ }},
+		{"source address mask", func(p *pdr) { p.appFilter.srcIPMask = 0 }},
+		{"destination address", func(p *pdr) { p.appFilter.dstIP++ }},
+		{"destination address mask", func(p *pdr) { p.appFilter.dstIPMask = 0 }},
+		{"protocol", func(p *pdr) { p.appFilter.proto++ }},
+		{"protocol mask", func(p *pdr) { p.appFilter.protoMask = 0 }},
+		{"source port range", func(p *pdr) { p.appFilter.srcPortRange = newRangeMatchPortRange(100, 201) }},
+		{"destination port", func(p *pdr) { p.appFilter.dstPortRange = newExactMatchPortRange(81) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			was, moved := keyedPDR(), keyedPDR()
+			tc.change(&moved)
+
+			if was.occupiesSameEntryAs(moved) {
+				t.Errorf("a rule whose %s changed is reported as occupying the same entry",
+					tc.name)
+			}
+		})
+	}
+}
+
+func TestAPdrStaysWhereItIsWhenSomethingOutsideTheKeyChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*pdr)
+	}{
+		{"precedence", func(p *pdr) { p.precedence = 42 }},
+		{"PDR ID", func(p *pdr) { p.pdrID = 7 }},
+		{"FAR ID", func(p *pdr) { p.farID = 7 }},
+		{"QER list", func(p *pdr) { p.qerIDList = []uint32{1, 2} }},
+		{"counter ID", func(p *pdr) { p.ctrID = 7 }},
+		{"F-SEID", func(p *pdr) { p.fseID = 7 }},
+		{"outer header removal", func(p *pdr) { p.needDecap = 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			was, still := keyedPDR(), keyedPDR()
+			tc.change(&still)
+
+			if !was.occupiesSameEntryAs(still) {
+				t.Errorf("a rule whose %s changed is reported as having moved; the "+
+					"datapath does not key on it", tc.name)
+			}
+		})
+	}
+}
+
+// TestAPdrStaysWhereItIsWhenItsWildcardIsSpeltDifferently covers the one pair of values
+// that are not equal but are the same entry: a PDR carrying no SDF Filter keeps the zero
+// port range, one carrying a filter that matches any port sets 0-65535, and
+// asTrivialTernaryMatch compiles both to the same ternary rule.
+func TestAPdrStaysWhereItIsWhenItsWildcardIsSpeltDifferently(t *testing.T) {
+	unfiltered, wildcard := keyedPDR(), keyedPDR()
+	unfiltered.appFilter.srcPortRange = portRange{}
+	wildcard.appFilter.srcPortRange = newWildcardPortRange()
+
+	if !unfiltered.occupiesSameEntryAs(wildcard) {
+		t.Errorf("%v and %v are reported as different entries; both compile to the same "+
+			"ternary rule", unfiltered.appFilter.srcPortRange, wildcard.appFilter.srcPortRange)
 	}
 }

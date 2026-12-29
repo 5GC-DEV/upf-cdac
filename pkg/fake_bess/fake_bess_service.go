@@ -29,6 +29,14 @@ const (
 	deleteCmd                    = "delete"
 )
 
+const (
+	msgUpdatedEntry    = "updated existing entry %v"
+	msgAddedEntry      = "added new entry %v"
+	msgEntryNotFound   = "entry not found: %v"
+	msgDeletedEntry    = "deleted existing entry %v"
+	msgShouldNotHappen = "should not happen"
+)
+
 type FakePdr struct {
 	srcIface     uint8
 	srcIfaceMask uint8
@@ -93,7 +101,7 @@ type FakeFar struct {
 
 	dstIntf       uint8
 	sendEndMarker bool
-	applyAction   uint8
+	action        uint8
 	tunnelType    uint8
 	tunnelIP4Src  uint32
 	tunnelIP4Dst  uint32
@@ -109,16 +117,26 @@ func (f FakeFar) String() string {
 		f.Drops(), f.Forwards(), f.Buffers())
 }
 
+// The action a FAR carries into the table is not the PFCP Apply Action: addFAR passes it
+// through setActionValue first, which turns it into the gate farLookup switches on. These
+// mirror the values there, and they are what UnmarshalFar reads back.
+const (
+	farForwardD uint8 = 0
+	farForwardU uint8 = 1
+	farDrop     uint8 = 2
+	farNotify   uint8 = 4
+)
+
 func (f *FakeFar) Drops() bool {
-	return utils.Uint8Has1stBit(f.applyAction)
+	return f.action == farDrop
 }
 
 func (f *FakeFar) Forwards() bool {
-	return utils.Uint8Has2ndBit(f.applyAction)
+	return f.action == farForwardD || f.action == farForwardU
 }
 
 func (f *FakeFar) Buffers() bool {
-	return utils.Uint8Has3rdBit(f.applyAction)
+	return f.action == farNotify
 }
 
 type FakeQer struct {
@@ -147,18 +165,79 @@ type fakeBessService struct {
 	bess_pb.UnimplementedBESSControlServer
 	modules map[string]module
 	mtx     sync.Mutex
+
+	// refusePdrAdd holds the PDR IDs whose next add the pdrLookup module declines.
+	refusePdrAdd map[uint32]bool
+	// pdrAdds is every PDR add the pdrLookup module took, in order.
+	pdrAdds []FakePdr
 }
+
+const (
+	// errnoNoEntry is ENOENT, what the real modules answer for a rule they do not hold.
+	errnoNoEntry = 2
+	// errnoNoSpace is ENOSPC, what the real modules answer for a table that is full.
+	errnoNoSpace = 28
+)
 
 func newFakeBESSService() *fakeBessService {
 	return &fakeBessService{
-		modules: make(map[string]module),
+		modules:      make(map[string]module),
+		refusePdrAdd: make(map[uint32]bool),
 	}
 }
 
-func (b *fakeBessService) GetOrAddModule(name string) module {
+// refuseNextPdrAdd has the pdrLookup module decline the next add of the PDR.
+func (b *fakeBessService) refuseNextPdrAdd(pdrID uint32) {
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
-	return b.unsafeGetOrAddModule(name)
+
+	b.refusePdrAdd[pdrID] = true
+}
+
+// pdrAddHistory returns every PDR add the pdrLookup module took.
+func (b *fakeBessService) pdrAddHistory() []FakePdr {
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+
+	return append([]FakePdr(nil), b.pdrAdds...)
+}
+
+// pdrAdd is the PDR an add to the pdrLookup module carries, if the request is one.
+func pdrAdd(request *bess_pb.CommandRequest) (FakePdr, bool) {
+	if request.Name != pdrLookupModuleName || request.Cmd != addCmd {
+		return FakePdr{}, false
+	}
+
+	wc := &bess_pb.WildcardMatchCommandAddArg{}
+	if err := request.Arg.UnmarshalTo(wc); err != nil {
+		return FakePdr{}, false
+	}
+
+	return UnmarshalPdr(wc), true
+}
+
+// GetModuleState returns a snapshot of what a module has been programmed with, taken
+// under the lock the gRPC handlers write it under.
+//
+// The messages are cloned rather than handed out: handleAddEntry resets and overwrites a
+// stored message in place when an add matches an entry already there, so returning the
+// stored pointers would leave a reader parsing a message the next add is rewriting. A
+// reader is a test goroutine and a writer is a gRPC handler, and the PFCP round trip
+// between them is a socket, which is not a happens-before edge the race detector can see
+// -- so anything short of a copy taken under the lock is a reportable race waiting for a
+// test to arrange it.
+func (b *fakeBessService) GetModuleState(name string) []proto.Message {
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+
+	msgs := b.unsafeGetOrAddModule(name).GetState()
+
+	snapshot := make([]proto.Message, 0, len(msgs))
+	for _, m := range msgs {
+		snapshot = append(snapshot, proto.Clone(m))
+	}
+
+	return snapshot
 }
 
 func (b *fakeBessService) unsafeGetOrAddModule(name string) module {
@@ -202,9 +281,37 @@ func (b *fakeBessService) ModuleCommand(ctx context.Context, request *bess_pb.Co
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
 
+	pdr, isPdrAdd := pdrAdd(request)
+
+	// A refusal comes back the way the real modules give one: over a healthy RPC, in
+	// the response, and with the table left as it was.
+	if isPdrAdd && b.refusePdrAdd[pdr.PdrID] {
+		delete(b.refusePdrAdd, pdr.PdrID)
+
+		return &bess_pb.CommandResponse{Error: &bess_pb.Error{
+			Code:   errnoNoSpace,
+			Errmsg: fmt.Sprintf("refused the add of PDR %d", pdr.PdrID),
+		}}, nil
+	}
+
 	m := b.unsafeGetOrAddModule(request.Name)
 	if err := m.HandleRequest(request.Cmd, request.Arg); err != nil {
+		// The real modules answer a delete of a rule they do not hold with ENOENT in the
+		// response, over a healthy RPC, and the agent counts that as done. As a gRPC
+		// error it would read as an RPC that did not complete, which the agent treats as
+		// an unknown outcome.
+		if status.Code(err) == codes.NotFound {
+			return &bess_pb.CommandResponse{Error: &bess_pb.Error{
+				Code:   errnoNoEntry,
+				Errmsg: status.Convert(err).Message(),
+			}}, nil
+		}
+
 		return nil, err
+	}
+
+	if isPdrAdd {
+		b.pdrAdds = append(b.pdrAdds, pdr)
 	}
 
 	return &bess_pb.CommandResponse{}, nil
@@ -255,7 +362,7 @@ func UnmarshalPdr(wc *bess_pb.WildcardMatchCommandAddArg) (p FakePdr) {
 	p.qerID = uint32(wc.Valuesv[3].GetValueInt())
 	p.farID = uint32(wc.Valuesv[4].GetValueInt())
 
-	return
+	return p
 }
 
 func UnmarshalFar(em *bess_pb.ExactMatchCommandAddArg) (f FakeFar) {
@@ -264,14 +371,14 @@ func UnmarshalFar(em *bess_pb.ExactMatchCommandAddArg) (f FakeFar) {
 	f.fseID = em.Fields[1].GetValueInt()
 
 	// Values.
-	f.applyAction = uint8(em.Values[0].GetValueInt())
+	f.action = uint8(em.Values[0].GetValueInt())
 	f.tunnelType = uint8(em.Values[1].GetValueInt())
 	f.tunnelIP4Src = uint32(em.Values[2].GetValueInt())
 	f.tunnelIP4Dst = uint32(em.Values[3].GetValueInt())
 	f.tunnelTEID = uint32(em.Values[4].GetValueInt())
 	f.tunnelPort = uint16(em.Values[5].GetValueInt())
 
-	return
+	return f
 }
 
 func UnmarshalSessionQer(qc *bess_pb.QosCommandAddArg) (q FakeQer) {
@@ -279,7 +386,7 @@ func UnmarshalSessionQer(qc *bess_pb.QosCommandAddArg) (q FakeQer) {
 	// srcIface = uint32(qc.Fields[0].GetValueInt())
 	q.fseID = qc.Fields[1].GetValueInt()
 
-	return
+	return q
 }
 
 func UnmarshalAppQer(qc *bess_pb.QosCommandAddArg) (q FakeQer) {
@@ -291,7 +398,7 @@ func UnmarshalAppQer(qc *bess_pb.QosCommandAddArg) (q FakeQer) {
 	// Values
 	q.qfi = uint8(qc.Values[0].GetValueInt())
 
-	return
+	return q
 }
 
 // Fake BESS module
@@ -314,7 +421,7 @@ func (b *baseModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 		return status.Errorf(codes.InvalidArgument, "invalid command: %v", cmd)
 	}
 
-	return
+	return err
 }
 
 type wildcardModule struct {
@@ -331,33 +438,14 @@ func (w *wildcardModule) GetState() (msgs []proto.Message) {
 
 func (w *wildcardModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 	if err = w.baseModule.HandleRequest(cmd, arg); err != nil {
-		return
+		return err
 	}
 
 	log := logger.BessLog.With("module", w.Name(), "cmd", cmd)
 
 	switch cmd {
 	case addCmd:
-		wc := &bess_pb.WildcardMatchCommandAddArg{}
-		err = arg.UnmarshalTo(wc)
-		if err != nil {
-			return err
-		}
-		var existing *bess_pb.WildcardMatchCommandAddArg
-		for _, e := range w.entries {
-			if fieldsAreEqual(e.GetValues(), wc.GetValues()) &&
-				fieldsAreEqual(e.GetMasks(), wc.GetMasks()) {
-				existing = e
-			}
-		}
-		if existing != nil {
-			log.Debugf("updated existing entry %v", existing)
-			existing.Reset()
-			proto.Merge(existing, wc)
-		} else {
-			log.Debugf("added new entry %v", wc)
-			w.entries = append(w.entries, wc)
-		}
+		return w.handleAddEntry(arg)
 	case deleteCmd:
 		wc := &bess_pb.WildcardMatchCommandDeleteArg{}
 		err = arg.UnmarshalTo(wc)
@@ -372,9 +460,9 @@ func (w *wildcardModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 			}
 		}
 		if idx == -1 {
-			return status.Errorf(codes.NotFound, "entry not found: %v", wc)
+			return status.Errorf(codes.NotFound, msgEntryNotFound, wc)
 		} else {
-			log.Debugf("deleted existing entry %v", w.entries[idx])
+			log.Debugf(msgDeletedEntry, w.entries[idx])
 			w.entries = append(w.entries[:idx], w.entries[idx+1:]...)
 		}
 	case clearCmd:
@@ -386,7 +474,36 @@ func (w *wildcardModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 		// clear all rules
 		w.entries = nil
 	default:
-		panic("should not happen")
+		panic(msgShouldNotHappen)
+	}
+
+	return nil
+}
+
+func (w *wildcardModule) handleAddEntry(arg *anypb.Any) error {
+	log := logger.BessLog.With("module", w.Name(), "cmd", addCmd)
+
+	wc := &bess_pb.WildcardMatchCommandAddArg{}
+	if err := arg.UnmarshalTo(wc); err != nil {
+		return err
+	}
+
+	var existing *bess_pb.WildcardMatchCommandAddArg
+	for _, e := range w.entries {
+		if fieldsAreEqual(e.GetValues(), wc.GetValues()) &&
+			fieldsAreEqual(e.GetMasks(), wc.GetMasks()) {
+			existing = e
+			break
+		}
+	}
+
+	if existing != nil {
+		log.Debugf(msgUpdatedEntry, existing)
+		existing.Reset()
+		proto.Merge(existing, wc)
+	} else {
+		log.Debugf(msgAddedEntry, wc)
+		w.entries = append(w.entries, wc)
 	}
 
 	return nil
@@ -401,37 +518,19 @@ func (e *exactMatchModule) GetState() (msgs []proto.Message) {
 	for _, em := range e.entries {
 		msgs = append(msgs, em)
 	}
-	return
+	return msgs
 }
 
 func (e *exactMatchModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 	if err = e.baseModule.HandleRequest(cmd, arg); err != nil {
-		return
+		return err
 	}
 
 	log := logger.BessLog.With("module", e.Name(), "cmd", cmd)
 
 	switch cmd {
 	case addCmd:
-		em := &bess_pb.ExactMatchCommandAddArg{}
-		err = arg.UnmarshalTo(em)
-		if err != nil {
-			return err
-		}
-		var existing *bess_pb.ExactMatchCommandAddArg
-		for _, et := range e.entries {
-			if fieldsAreEqual(et.GetFields(), em.GetFields()) {
-				existing = et
-			}
-		}
-		if existing != nil {
-			log.Debugf("updated existing entry %v", em)
-			existing.Reset()
-			proto.Merge(existing, em)
-		} else {
-			log.Debugf("added new entry %v", em)
-			e.entries = append(e.entries, em)
-		}
+		return e.handleAddEntry(arg)
 	case deleteCmd:
 		em := &bess_pb.ExactMatchCommandDeleteArg{}
 		err = arg.UnmarshalTo(em)
@@ -445,9 +544,9 @@ func (e *exactMatchModule) HandleRequest(cmd string, arg *anypb.Any) (err error)
 			}
 		}
 		if idx == -1 {
-			return status.Errorf(codes.NotFound, "entry not found: %v", em)
+			return status.Errorf(codes.NotFound, msgEntryNotFound, em)
 		} else {
-			log.Debugf("deleted existing entry %v", e.entries[idx])
+			log.Debugf(msgDeletedEntry, e.entries[idx])
 			e.entries = append(e.entries[:idx], e.entries[idx+1:]...)
 		}
 	case clearCmd:
@@ -459,7 +558,35 @@ func (e *exactMatchModule) HandleRequest(cmd string, arg *anypb.Any) (err error)
 		// clear all rules
 		e.entries = nil
 	default:
-		panic("should not happen")
+		panic(msgShouldNotHappen)
+	}
+
+	return nil
+}
+
+func (e *exactMatchModule) handleAddEntry(arg *anypb.Any) error {
+	log := logger.BessLog.With("module", e.Name(), "cmd", addCmd)
+
+	em := &bess_pb.ExactMatchCommandAddArg{}
+	if err := arg.UnmarshalTo(em); err != nil {
+		return err
+	}
+
+	var existing *bess_pb.ExactMatchCommandAddArg
+	for _, et := range e.entries {
+		if fieldsAreEqual(et.GetFields(), em.GetFields()) {
+			existing = et
+			break
+		}
+	}
+
+	if existing != nil {
+		log.Debugf(msgUpdatedEntry, existing)
+		existing.Reset()
+		proto.Merge(existing, em)
+	} else {
+		log.Debugf(msgAddedEntry, em)
+		e.entries = append(e.entries, em)
 	}
 
 	return nil
@@ -477,39 +604,21 @@ func (q *qosModule) GetState() (msgs []proto.Message) {
 	for _, em := range q.entries {
 		msgs = append(msgs, em)
 	}
-	return
+	return msgs
 }
 
 func (q *qosModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 	q.mutex.Lock()
 	defer q.mutex.Unlock()
 	if err = q.baseModule.HandleRequest(cmd, arg); err != nil {
-		return
+		return err
 	}
 
 	log := logger.BessLog.With("module", q.Name(), "cmd", cmd)
 
 	switch cmd {
 	case addCmd:
-		wc := &bess_pb.QosCommandAddArg{}
-		err = arg.UnmarshalTo(wc)
-		if err != nil {
-			return err
-		}
-		var existing *bess_pb.QosCommandAddArg
-		for _, e := range q.entries {
-			if fieldsAreEqual(e.GetFields(), wc.GetFields()) {
-				existing = e
-			}
-		}
-		if existing != nil {
-			log.Debugf("updated existing entry %v", existing)
-			existing.Reset()
-			proto.Merge(existing, wc)
-		} else {
-			log.Debugf("added new entry %v", wc)
-			q.entries = append(q.entries, wc)
-		}
+		return q.handleAddEntry(arg)
 	case deleteCmd:
 		qc := &bess_pb.QosCommandDeleteArg{}
 		err = arg.UnmarshalTo(qc)
@@ -523,9 +632,9 @@ func (q *qosModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 			}
 		}
 		if idx == -1 {
-			return status.Errorf(codes.NotFound, "entry not found: %v", qc)
+			return status.Errorf(codes.NotFound, msgEntryNotFound, qc)
 		} else {
-			log.Debugf("deleted existing entry %v", q.entries[idx])
+			log.Debugf(msgDeletedEntry, q.entries[idx])
 			q.entries = append(q.entries[:idx], q.entries[idx+1:]...)
 		}
 	case clearCmd:
@@ -537,7 +646,35 @@ func (q *qosModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 		// clear all rules
 		q.entries = nil
 	default:
-		panic("should not happen")
+		panic(msgShouldNotHappen)
+	}
+
+	return nil
+}
+
+func (q *qosModule) handleAddEntry(arg *anypb.Any) error {
+	log := logger.BessLog.With("module", q.Name(), "cmd", addCmd)
+
+	wc := &bess_pb.QosCommandAddArg{}
+	if err := arg.UnmarshalTo(wc); err != nil {
+		return err
+	}
+
+	var existing *bess_pb.QosCommandAddArg
+	for _, e := range q.entries {
+		if fieldsAreEqual(e.GetFields(), wc.GetFields()) {
+			existing = e
+			break
+		}
+	}
+
+	if existing != nil {
+		log.Debugf(msgUpdatedEntry, existing)
+		existing.Reset()
+		proto.Merge(existing, wc)
+	} else {
+		log.Debugf(msgAddedEntry, wc)
+		q.entries = append(q.entries, wc)
 	}
 
 	return nil
@@ -552,37 +689,19 @@ func (q *gtpuPathMonitoringModule) GetState() (msgs []proto.Message) {
 	for _, em := range q.entries {
 		msgs = append(msgs, em)
 	}
-	return
+	return msgs
 }
 
 func (q *gtpuPathMonitoringModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 	if err = q.baseModule.HandleRequest(cmd, arg); err != nil {
-		return
+		return err
 	}
 
 	log := logger.BessLog.With("module", q.Name(), "cmd", cmd)
 
 	switch cmd {
 	case addCmd:
-		wc := &bess_pb.GtpuPathMonitoringCommandAddDeleteArg{}
-		err = arg.UnmarshalTo(wc)
-		if err != nil {
-			return err
-		}
-		var existing *bess_pb.GtpuPathMonitoringCommandAddDeleteArg
-		for _, e := range q.entries {
-			if e.GetGnbIp() == wc.GetGnbIp() {
-				existing = e
-			}
-		}
-		if existing != nil {
-			log.Debugf("updated existing entry %v", existing)
-			existing.Reset()
-			proto.Merge(existing, wc)
-		} else {
-			log.Debugf("added new entry %v", wc)
-			q.entries = append(q.entries, wc)
-		}
+		return q.handleAddEntry(arg)
 	case deleteCmd:
 		qc := &bess_pb.GtpuPathMonitoringCommandAddDeleteArg{}
 		err = arg.UnmarshalTo(qc)
@@ -596,9 +715,9 @@ func (q *gtpuPathMonitoringModule) HandleRequest(cmd string, arg *anypb.Any) (er
 			}
 		}
 		if idx == -1 {
-			return status.Errorf(codes.NotFound, "entry not found: %v", qc)
+			return status.Errorf(codes.NotFound, msgEntryNotFound, qc)
 		} else {
-			log.Debugf("deleted existing entry %v", q.entries[idx])
+			log.Debugf(msgDeletedEntry, q.entries[idx])
 			q.entries = append(q.entries[:idx], q.entries[idx+1:]...)
 		}
 	case clearCmd:
@@ -610,7 +729,35 @@ func (q *gtpuPathMonitoringModule) HandleRequest(cmd string, arg *anypb.Any) (er
 		// clear all rules
 		q.entries = nil
 	default:
-		panic("should not happen")
+		panic(msgShouldNotHappen)
+	}
+
+	return nil
+}
+
+func (q *gtpuPathMonitoringModule) handleAddEntry(arg *anypb.Any) error {
+	log := logger.BessLog.With("module", q.Name(), "cmd", addCmd)
+
+	wc := &bess_pb.GtpuPathMonitoringCommandAddDeleteArg{}
+	if err := arg.UnmarshalTo(wc); err != nil {
+		return err
+	}
+
+	var existing *bess_pb.GtpuPathMonitoringCommandAddDeleteArg
+	for _, e := range q.entries {
+		if e.GetGnbIp() == wc.GetGnbIp() {
+			existing = e
+			break
+		}
+	}
+
+	if existing != nil {
+		log.Debugf(msgUpdatedEntry, existing)
+		existing.Reset()
+		proto.Merge(existing, wc)
+	} else {
+		log.Debugf(msgAddedEntry, wc)
+		q.entries = append(q.entries, wc)
 	}
 
 	return nil

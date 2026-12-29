@@ -1,16 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Intel Corporation
 // Copyright 2022 Open Networking Foundation
+// SPDX-License-Identifier: Apache-2.0
 
 package integration
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
-	"net/http"
-	"os"
 	"runtime"
-	"time"
 
 	"github.com/omec-project/upf-epc/pfcpiface"
 	"go.uber.org/zap"
@@ -19,12 +14,22 @@ import (
 const (
 	ConfigDefault = iota
 	ConfigUPFBasedIPAllocation
-	ConfigWipeOutOnUP4Restart
+	// A pool holding exactly two usable addresses, so that whether a rejected
+	// session released its address is observable as capacity. With the /16 pool
+	// it is not: a release returns an address to the back of the free queue while
+	// allocation takes from the front, so the next session gets the next address
+	// either way.
+	ConfigUPFBasedIPAllocationTinyPool
 )
 
 const (
 	UEPoolUPF = "10.250.0.0/16"
-	UEPoolCP  = "17.0.0.0/16"
+	// UEDnn is the Network Instance the allocating PDRs name, which selects the pool.
+	UEDnn = "internet"
+	// /30 is four addresses; NewIPPool drops the network and broadcast ones, so
+	// this yields exactly .1 and .2.
+	UEPoolUPFTiny = "10.251.0.0/30"
+	UEPoolCP      = "17.0.0.0/16"
 )
 
 var baseConfig = pfcpiface.Conf{
@@ -57,112 +62,31 @@ func BESSConfigUPFBasedIPAllocation() pfcpiface.Conf {
 	config := BESSConfigDefault()
 	config.CPIface = pfcpiface.CPIfaceInfo{
 		EnableUeIPAlloc: true,
-		DnnList: []pfcpiface.DNNInfo{ // Correct reference
-			{
-				// Dnn:      "internet",
-				UEIPPool: UEPoolUPF,
-			},
-		},
-	}
-	return config
-}
-
-func UP4ConfigDefault() pfcpiface.Conf {
-	var up4Server string
-	switch os.Getenv(EnvMode) {
-	case ModeDocker:
-		up4Server = "mock-up4"
-	case ModeNative:
-		up4Server = "127.0.0.1"
-	}
-
-	config := baseConfig
-	config.EnableP4rt = true
-	config.EnableGtpuPathMonitoring = false
-	config.P4rtcIface = pfcpiface.P4rtcInfo{
-		SliceID:     1,
-		AccessIP:    upfN3Address + "/32",
-		P4rtcServer: up4Server,
-		P4rtcPort:   "50001",
-		QFIToTC: map[uint8]uint8{
-			8: 2,
-		},
-		DefaultTC: 3,
-	}
-
-	config.CPIface = pfcpiface.CPIfaceInfo{
-		// EnableUeIPAlloc: true,
-		DnnList: []pfcpiface.DNNInfo{
-			{
-				UEIPPool: UEPoolCP,
-			},
-		},
+		UEIPPools:       []pfcpiface.UEIPPoolInfo{{Dnn: UEDnn, Pool: UEPoolUPF}},
 	}
 
 	return config
 }
 
-func UP4ConfigUPFBasedIPAllocation() pfcpiface.Conf {
-	config := UP4ConfigDefault()
+func BESSConfigUPFBasedIPAllocationTinyPool() pfcpiface.Conf {
+	config := BESSConfigDefault()
 	config.CPIface = pfcpiface.CPIfaceInfo{
 		EnableUeIPAlloc: true,
-		DnnList: []pfcpiface.DNNInfo{
-			{
-				UEIPPool: UEPoolUPF,
-			},
-		},
+		UEIPPools:       []pfcpiface.UEIPPoolInfo{{Dnn: UEDnn, Pool: UEPoolUPFTiny}},
 	}
 
 	return config
 }
 
-func UP4ConfigWipeOutOnUP4Restart() pfcpiface.Conf {
-	config := UP4ConfigDefault()
-	config.P4rtcIface.ClearStateOnRestart = true
-
-	return config
-}
-
-func GetConfig(datapath string, configType uint32) pfcpiface.Conf {
-	switch datapath {
-	case DatapathUP4:
-		switch configType {
-		case ConfigDefault:
-			return UP4ConfigDefault()
-		case ConfigUPFBasedIPAllocation:
-			return UP4ConfigUPFBasedIPAllocation()
-		case ConfigWipeOutOnUP4Restart:
-			return UP4ConfigWipeOutOnUP4Restart()
-		}
-	case DatapathBESS:
-		switch configType {
-		case ConfigDefault:
-			return BESSConfigDefault()
-		case ConfigUPFBasedIPAllocation:
-			return BESSConfigUPFBasedIPAllocation()
-		}
+func GetConfig(configType uint32) pfcpiface.Conf {
+	switch configType {
+	case ConfigDefault:
+		return BESSConfigDefault()
+	case ConfigUPFBasedIPAllocation:
+		return BESSConfigUPFBasedIPAllocation()
+	case ConfigUPFBasedIPAllocationTinyPool:
+		return BESSConfigUPFBasedIPAllocationTinyPool()
 	}
 
 	panic("wrong datapath or config type provided")
-}
-
-func PushSliceMeterConfig(sliceConfig pfcpiface.NetworkSlice) error {
-	rawSliceConfig, err := json.Marshal(sliceConfig)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.8:8080/v1/config/network-slices", bytes.NewBuffer(rawSliceConfig))
-	if err != nil {
-		return err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	req.Header.Set("Content-Type", "application/json")
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	return nil
 }

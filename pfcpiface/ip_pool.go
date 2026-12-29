@@ -4,6 +4,7 @@
 package pfcpiface
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -11,6 +12,10 @@ import (
 
 	"github.com/omec-project/upf-epc/logger"
 )
+
+// errPoolExhausted reports that a pool has no free address left; it is answered with
+// cause "All dynamic addresses are occupied" (TS 29.244 clause 8.2.1).
+var errPoolExhausted = errors.New("all dynamic addresses are occupied")
 
 type IPPool struct {
 	mu       sync.Mutex
@@ -60,7 +65,7 @@ func (i *IPPool) LookupOrAllocIP(seid uint64) (net.IP, error) {
 
 	// Check capacity before new allocations.
 	if len(i.freePool) == 0 {
-		return nil, ErrOperationFailedWithReason("IP allocation", "ip pool empty")
+		return nil, fmt.Errorf("IP allocation failed: %w", errPoolExhausted)
 	}
 
 	ip = i.freePool[0]
@@ -74,21 +79,44 @@ func (i *IPPool) LookupOrAllocIP(seid uint64) (net.IP, error) {
 	return ipVal, nil
 }
 
-func (i *IPPool) DeallocIP(seid uint64) error {
+// Holds reports whether the pool holds an address for seid.
+func (i *IPPool) Holds(seid uint64) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	_, ok := i.inventory[seid]
+
+	return ok
+}
+
+// Release returns the address held for seid to the pool and reports whether there was
+// one to return. The inventory is the only record of an allocation that every session
+// carries for as long as it exists, which is why the release is keyed by SEID: a
+// session's rules are not. A session for which the UPF allocated nothing -- the control
+// plane supplied the UE address -- has nothing to release, and that is the ordinary
+// case rather than a failure.
+func (i *IPPool) Release(seid uint64) bool {
+	// UE IP allocation is optional: initTimersAndIPPool builds a pool only when
+	// enable_ue_ip_alloc is set, so a deployment whose control plane assigns the
+	// addresses has no pool at all. Every caller is on a teardown path that runs
+	// either way, so the absent pool is answered here rather than at each of them.
+	if i == nil {
+		return false
+	}
+
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
 	ip, ok := i.inventory[seid]
 	if !ok {
-		logger.PfcpLog.Warnln("attempt to dealloc non-existent session", seid)
-		return ErrInvalidArgumentWithReason("seid", seid, "can't dealloc non-existent session")
+		return false
 	}
 
 	delete(i.inventory, seid)
 	i.freePool = append(i.freePool, ip) // Simply append to enqueue.
-	logger.PfcpLog.Debugln("deallocated session", seid, "IP", ip)
+	logger.PfcpLog.Debugln("released session", seid, "IP", ip)
 
-	return nil
+	return true
 }
 
 func (i *IPPool) String() string {
@@ -99,10 +127,10 @@ func (i *IPPool) String() string {
 	sb.WriteString("inventory: ")
 
 	for s, e := range i.inventory {
-		sb.WriteString(fmt.Sprintf("{F-SEID %v -> %+v} ", s, e))
+		fmt.Fprintf(&sb, "{F-SEID %v -> %+v} ", s, e)
 	}
 
-	sb.WriteString(fmt.Sprintf("Number of free IP addresses left: %d", len(i.freePool)))
+	fmt.Fprintf(&sb, "Number of free IP addresses left: %d", len(i.freePool))
 
 	return sb.String()
 }

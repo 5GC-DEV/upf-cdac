@@ -6,66 +6,63 @@ Copyright 2022 Open Networking Foundation
 
 ## New Features or Improvements to the BESS pipeline
 
-When implementing new features or making improvements to the `BESS` pipeline,
-the easiest way to do so is by:
+The BESS source used by UPF is part of this repository under `bess/`. Make BESS
+pipeline changes in that directory and submit them through the UPF review and
+CI process.
 
-- Clone the `bess` repository inside the UPF repository
+The root `Dockerfile` compiles the source in `bess/` and produces the `upf-bess`
+image. It is no longer necessary to clone BESS separately and build a standalone
+`bess_build` image.
+
+Build both UPF images with the default architecture selection:
+
 ```bash
-$ cd <path/to/upf>
-$ git clone https://github.com/<your-user>/bess.git
+CPU=native make docker-build
 ```
 
-- **Temporarily** modify Dockerfile to use the `bess` cloned in the previous
-step
-```diff
-diff --git a/Dockerfile b/Dockerfile
-index 052456d..03b7d33 100644
---- a/Dockerfile
-+++ b/Dockerfile
-@@ -11,9 +11,7 @@ RUN apt-get update && \
+To build only the BESS-based datapath image, or to select a deployment CPU
+architecture, use `DOCKER_TARGETS` and `CPU`:
 
- # BESS pre-reqs
- WORKDIR /bess
--ARG BESS_COMMIT=master
--RUN git clone https://github.com/omec-project/bess.git .
--RUN git checkout ${BESS_COMMIT}
-+COPY bess/ .
- RUN cp -a protobuf /protobuf
-
- # Stage bess-build: builds bess with its dependencies
+```bash
+DOCKER_TARGETS=bess CPU=haswell make docker-build
+DOCKER_TARGETS=bess CPU=ivybridge make docker-build
 ```
 
-- Implement a feature or make modifications
+The default `CPU=native` is intended for development. Select a named CPU only
+when the target deployment requires it.
 
-- Test the modifications
+For changes that affect BESS protobuf definitions, regenerate both consumers:
 
-- Revert change in Dockerfile
-```diff
-diff --git a/Dockerfile b/Dockerfile
-index 03b7d33..052456d 100644
---- a/Dockerfile
-+++ b/Dockerfile
-@@ -11,7 +11,9 @@ RUN apt-get update && \
-
- # BESS pre-reqs
- WORKDIR /bess
--COPY bess/ .
-+ARG BESS_COMMIT=master
-+RUN git clone https://github.com/omec-project/bess.git .
-+RUN git checkout ${BESS_COMMIT}
- RUN cp -a protobuf /protobuf
-
- # Stage bess-build: builds bess with its dependencies
+```bash
+make pb
+make py-pb
 ```
 
-- Commit your changes to `bess` repository and, if needed, `upf` repository
-- Open pull request in `bess` repository and, if needed, `upf` repository
+`make pb` writes the Go bindings in `pfcpiface/bess_pb`, which are committed.
+It uses the pinned `protoc`, `protoc-gen-go` and `protoc-gen-go-grpc` versions
+in the `protoc-go` and `protoc-gen` stages of the `Dockerfile`, and only needs
+the `.proto` files, so it doesn't build BESS. Commit its output unchanged:
+`golangci-lint` and the pre-commit hooks leave `*.pb.go` files alone, and CI
+fails if the committed bindings differ from what `make pb` produces. After
+changing a pinned version, run `make pb` and commit the result. `make py-pb`
+writes the Python bindings that the PTF tests use into `ptf/lib`; they aren't
+committed.
+
+Run the UPF test suites as appropriate:
+
+```bash
+make test
+make test-integration
+```
+
+UPF CI runs the BESS source build, BESS tests, and BESS formatting checks when
+files under `bess/` change.
 
 
 ## Testing local Go dependencies
 
 The `upf` repository relies on some external Go dependencies, which are not
-mature yet (e.g. pfcpsim or p4runtime-go-client).
+mature yet (e.g. pfcpsim).
 It's often needed to extend those dependencies first, before adding a new
 feature to the PFCP Agent. However, when using Go modules and containerized
 environment, it's hard to test work-in-progress (WIP) changes to local
@@ -75,7 +72,7 @@ vendoring, instead of Go modules, for development purposes.
 To use a local Go dependency add the `replace` directive to `go.mod`. An example:
 
 ```
-replace github.com/antoninbas/p4runtime-go-client v0.0.0-20211006214122-ea704d54a7d3 => ../p4runtime-go-client
+replace github.com/omec-project/pfcpsim v1.3.1 => ../pfcpsim
 ```
 
 Then, to build the Docker image using the local dependency:
@@ -87,5 +84,5 @@ DOCKER_BUILD_ARGS="--build-arg GOFLAGS=-mod=vendor" make docker-build
 To run E2E integration tests with the local dependency:
 
 ```
-DOCKER_BUILD_ARGS="--build-arg GOFLAGS=-mod=vendor" make test-up4-integration
+DOCKER_BUILD_ARGS="--build-arg GOFLAGS=-mod=vendor" make test-integration
 ```

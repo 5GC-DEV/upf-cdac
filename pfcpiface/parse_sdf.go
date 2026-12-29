@@ -17,6 +17,11 @@ import (
 const (
 	reservedProto         = uint8(0xff)
 	Ipv4WildcardNetString = "0.0.0.0/0"
+
+	filterActionPermit = "permit"
+	filterActionDeny   = "deny"
+	filterDirectionIn  = "in"
+	filterDirectionOut = "out"
 )
 
 var errBadFilterDesc = errors.New("unsupported Filter Description format")
@@ -117,7 +122,11 @@ func parseFlowDesc(flowDesc, ueIP string) (*ipFilterRule, error) {
 	}
 
 	ipf.direction = fields[1]
-	ipf.proto, _ = parseL4Proto(fields[2])
+	proto, err := parseL4Proto(fields[2])
+	if err != nil {
+		return nil, err
+	}
+	ipf.proto = proto
 
 	// bring to common intermediate representation
 	xform := func(i int) {
@@ -135,47 +144,8 @@ func parseFlowDesc(flowDesc, ueIP string) (*ipFilterRule, error) {
 		}
 	}
 
-	for i := 3; i < len(fields); i++ {
-		switch fields[i] {
-		case "from":
-			i++
-			xform(i)
-
-			err := ipf.src.parseNet(fields[i])
-			if err != nil {
-				parseLog.Errorln(err)
-				return nil, err
-			}
-
-			if fields[i+1] != "to" {
-				i++
-
-				err = ipf.src.parsePort(fields[i])
-				if err != nil {
-					parseLog.Errorln("src port parse failed", err)
-					return nil, err
-				}
-			}
-		case "to":
-			i++
-			xform(i)
-
-			err := ipf.dst.parseNet(fields[i])
-			if err != nil {
-				parseLog.Errorln(err)
-				return nil, err
-			}
-
-			if i < len(fields)-1 {
-				i++
-
-				err = ipf.dst.parsePort(fields[i])
-				if err != nil {
-					parseLog.Errorln("dst port parse failed", err)
-					return nil, err
-				}
-			}
-		}
+	if err := processFlowFields(fields, ipf, parseLog, xform); err != nil {
+		return nil, err
 	}
 
 	parseLog = parseLog.With("ip-filter", ipf)
@@ -184,10 +154,68 @@ func parseFlowDesc(flowDesc, ueIP string) (*ipFilterRule, error) {
 	return ipf, nil
 }
 
+func processFlowFields(fields []string, ipf *ipFilterRule, parseLog interface{ Errorln(...any) }, xform func(int)) error {
+	for i := 3; i < len(fields); i++ {
+		switch fields[i] {
+		case "from":
+			i++
+			if i >= len(fields) {
+				return errBadFilterDesc
+			}
+			xform(i)
+
+			err := ipf.src.parseNet(fields[i])
+			if err != nil {
+				parseLog.Errorln(err)
+				return err
+			}
+
+			if i+1 < len(fields) && fields[i+1] != "to" {
+				i++
+				if i >= len(fields) {
+					return errBadFilterDesc
+				}
+				xform(i)
+				err := ipf.src.parsePort(fields[i])
+				if err != nil {
+					parseLog.Errorln("src port parse failed", err)
+					return err
+				}
+			}
+		case "to":
+			i++
+			if i >= len(fields) {
+				return errBadFilterDesc
+			}
+			xform(i)
+
+			err := ipf.dst.parseNet(fields[i])
+			if err != nil {
+				parseLog.Errorln(err)
+				return err
+			}
+
+			if i+1 < len(fields) {
+				i++
+				if i >= len(fields) {
+					return errBadFilterDesc
+				}
+				xform(i)
+				err := ipf.dst.parsePort(fields[i])
+				if err != nil {
+					parseLog.Errorln("dst port parse failed", err)
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func parseAction(action string) error {
 	switch action {
-	case "permit":
-	case "deny":
+	case filterActionPermit:
+	case filterActionDeny:
 	default:
 		return errBadFilterDesc
 	}
@@ -197,8 +225,8 @@ func parseAction(action string) error {
 
 func parseDirection(dir string) error {
 	switch dir {
-	case "in":
-	case "out":
+	case filterDirectionIn:
+	case filterDirectionOut:
 	default:
 		return errBadFilterDesc
 	}
@@ -213,6 +241,8 @@ func parseL4Proto(proto string) (uint8, error) {
 	}
 
 	switch proto {
+	case "ip":
+		return reservedProto, nil
 	case "udp":
 		return 17, nil
 	case "tcp":

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2020 Intel Corporation
+// Copyright (C) 2020-Present Intel Corporation
 // Copyright 2022 Open Networking Foundation
 
 package pfcpiface
@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 
 	"github.com/omec-project/upf-epc/logger"
 	"github.com/wmnsk/go-pfcp/ie"
@@ -66,6 +67,14 @@ func (pr portRange) Width() uint16 {
 	}
 }
 
+// sameMatch reports whether both ranges reach the datapath as the same rule. "Any port"
+// has two spellings -- the zero value, which a PDR carrying no SDF Filter keeps, and
+// newWildcardPortRange(), which every filter path sets -- and asTrivialTernaryMatch
+// compiles both to the same ternary rule.
+func (pr portRange) sameMatch(other portRange) bool {
+	return pr == other || pr.isWildcardMatch() && other.isWildcardMatch()
+}
+
 func (pr portRange) isWildcardMatch() bool {
 	return pr.low == 0 && pr.high == math.MaxUint16 ||
 		pr.low == 0 && pr.high == 0
@@ -119,7 +128,8 @@ func (pr portRange) asComplexTernaryMatches(strategy RangeConversionStrategy) ([
 		return rules, nil
 	}
 
-	if strategy == Exact {
+	switch strategy {
+	case Exact:
 		if pr.Width() > 100 {
 			return nil, ErrInvalidArgumentWithReason("asComplexTernaryMatches", pr,
 				"port range too wide for exact match strategy")
@@ -128,48 +138,54 @@ func (pr portRange) asComplexTernaryMatches(strategy RangeConversionStrategy) ([
 		for port := int(pr.low); port <= int(pr.high); port++ {
 			rules = append(rules, portRangeTernaryRule{uint16(port), math.MaxUint16})
 		}
-	} else if strategy == Ternary {
+	case Ternary:
 		// Adapted from https://stackoverflow.com/a/66959276
-		const limit = math.MaxUint16
-		maxPort := func(port, mask uint16) uint16 {
-			xid := limit - mask
-			nid := port & mask
-			return nid + xid
-		}
-
-		portMask := func(port, end uint16) uint16 {
-			bit := uint16(1)
-			mask := uint16(limit)
-			testMask := uint16(limit)
-			netPort := port & limit
-			maximumPort := maxPort(netPort, limit)
-
-			for netPort > 0 && maximumPort < end {
-				netPort = port & testMask
-				if netPort < port {
-					break
-				}
-				maximumPort = maxPort(netPort, testMask)
-				if maximumPort <= end {
-					mask = testMask
-				}
-				testMask -= bit
-				bit <<= 1
-			}
-			return mask
-		}
-
-		port := uint32(pr.low) // Promote to higher bit width for greater-equals check.
-		for port <= uint32(pr.high) {
-			mask := portMask(uint16(port), pr.high)
-			rules = append(rules, portRangeTernaryRule{uint16(port), mask})
-			port = uint32(maxPort(uint16(port), mask)) + 1
-		}
-	} else {
+		return pr.buildTernaryRules(), nil
+	default:
 		return nil, ErrInvalidArgument("asComplexTernaryMatches", strategy)
 	}
 
 	return rules, nil
+}
+
+func (pr portRange) buildTernaryRules() []portRangeTernaryRule {
+	const limit = math.MaxUint16
+	maxPort := func(port, mask uint16) uint16 {
+		xid := limit - mask
+		nid := port & mask
+		return nid + xid
+	}
+
+	portMask := func(port, end uint16) uint16 {
+		bit := uint16(1)
+		mask := uint16(limit)
+		testMask := uint16(limit)
+		netPort := port & limit
+		maximumPort := maxPort(netPort, limit)
+
+		for netPort > 0 && maximumPort < end {
+			netPort = port & testMask
+			if netPort < port {
+				break
+			}
+			maximumPort = maxPort(netPort, testMask)
+			if maximumPort <= end {
+				mask = testMask
+			}
+			testMask -= bit
+			bit <<= 1
+		}
+		return mask
+	}
+
+	rules := make([]portRangeTernaryRule, 0)
+	port := uint32(pr.low) // Promote to higher bit width for greater-equals check.
+	for port <= uint32(pr.high) {
+		mask := portMask(uint16(port), pr.high)
+		rules = append(rules, portRangeTernaryRule{uint16(port), mask})
+		port = uint32(maxPort(uint16(port), mask)) + 1
+	}
+	return rules
 }
 
 type portRangeTernaryRule struct {
@@ -187,6 +203,23 @@ type portRangeTernaryCartesianProduct struct {
 
 // CreatePortRangeCartesianProduct converts two port ranges into a list of ternary
 // rules covering the same range.
+// errPDRNotProgrammable is a PDR the datapath cannot program as provisioned.
+var errPDRNotProgrammable = errors.New("PDR cannot be programmed into the datapath")
+
+// pdrNotProgrammable is a PDR whose match the datapath cannot express. The message is
+// refused with "Rule creation/modification Failure" and the PDR as the Failed Rule ID
+// (clauses 6.3.2.3, 6.3.3.3 and 8.2.1), as a URR this UPF does not act on is.
+type pdrNotProgrammable struct {
+	pdrID uint16
+	err   error
+}
+
+func (e *pdrNotProgrammable) Error() string {
+	return fmt.Sprintf("PDR %d: %v: %v", e.pdrID, errPDRNotProgrammable, e.err)
+}
+
+func (e *pdrNotProgrammable) Unwrap() error { return errPDRNotProgrammable }
+
 func CreatePortRangeCartesianProduct(src, dst portRange) ([]portRangeTernaryCartesianProduct, error) {
 	// A single range rule can result in multiple ternary ones. To cover the same range of packets,
 	// we need to create the Cartesian product of src and dst rules. For now, we only allow one true
@@ -208,14 +241,7 @@ func CreatePortRangeCartesianProduct(src, dst portRange) ([]portRangeTernaryCart
 		if err != nil {
 			return nil, err
 		}
-
-		for _, r := range srcTernaryRules {
-			p := portRangeTernaryCartesianProduct{
-				srcPort: r.port, srcMask: r.mask,
-				dstPort: dstTernary.port, dstMask: dstTernary.mask,
-			}
-			rules = append(rules, p)
-		}
+		rules = buildRulesFromRange(srcTernaryRules, dstTernary, true)
 	} else if dst.isRangeMatch() {
 		dstTernaryRules, err := dst.asComplexTernaryMatches(Exact)
 		if err != nil {
@@ -227,13 +253,7 @@ func CreatePortRangeCartesianProduct(src, dst portRange) ([]portRangeTernaryCart
 			return nil, err
 		}
 
-		for _, r := range dstTernaryRules {
-			p := portRangeTernaryCartesianProduct{
-				srcPort: srcTernary.port, srcMask: srcTernary.mask,
-				dstPort: r.port, dstMask: r.mask,
-			}
-			rules = append(rules, p)
-		}
+		rules = buildRulesFromRange(dstTernaryRules, srcTernary, false)
 	} else {
 		// Neither is range. Only one rule needed.
 		srcTernary, err := src.asTrivialTernaryMatch()
@@ -254,6 +274,29 @@ func CreatePortRangeCartesianProduct(src, dst portRange) ([]portRangeTernaryCart
 	}
 
 	return rules, nil
+}
+
+func buildRulesFromRange(
+	rangeRules []portRangeTernaryRule,
+	fixedRule portRangeTernaryRule,
+	isSrcRange bool,
+) []portRangeTernaryCartesianProduct {
+	rules := make([]portRangeTernaryCartesianProduct, 0, len(rangeRules))
+	for _, r := range rangeRules {
+		if isSrcRange {
+			rules = append(rules, portRangeTernaryCartesianProduct{
+				srcPort: r.port, srcMask: r.mask,
+				dstPort: fixedRule.port, dstMask: fixedRule.mask,
+			})
+		} else {
+			rules = append(rules, portRangeTernaryCartesianProduct{
+				srcPort: fixedRule.port, srcMask: fixedRule.mask,
+				dstPort: r.port, dstMask: r.mask,
+			})
+		}
+	}
+
+	return rules
 }
 
 type applicationFilter struct {
@@ -290,6 +333,17 @@ type pdr struct {
 	qerIDList   []uint32
 	needDecap   uint8
 	allocIPFlag bool
+
+	// urrIDList is the URRs that measure this PDR's traffic. hasURRIDs says whether the
+	// message the PDR was parsed from carried any: an Update PDR carries the list only
+	// when it changes (TS 29.244 Table 7.5.4.2-1).
+	urrIDList []uint32
+	hasURRIDs bool
+
+	// chooseID groups the PDRs of one message that are to share the F-TEID allocated for
+	// them, when hasChooseID says the control plane sent one (TS 29.244 clause 5.5.3).
+	chooseID    uint8
+	hasChooseID bool
 }
 
 func needAllocIP(ueIPaddr *ie.UEIPAddressFields) bool {
@@ -306,13 +360,41 @@ func (af applicationFilter) String() string {
 		af.protoMask, af.srcPortRange, af.dstPortRange)
 }
 
+// occupiesSameEntryAs reports whether both rules would land on the same datapath entry.
+//
+// The fields compared here are the ones delPDR builds its delete key from (bess.go): the
+// source interface, the tunnel it arrives on, and the application filter, each with its
+// mask. Precedence is written as the entry's priority and the PDR ID as one of its
+// values, and neither is part of the key -- so a rule can change either and still occupy
+// the entry it already had. If the delete key ever gains a field, it has to gain one
+// here too.
+//
+// The ports are compared through sameMatch rather than by value, because delPDR keys on
+// what CreatePortRangeCartesianProduct makes of a range, not on the range itself.
+func (p pdr) occupiesSameEntryAs(other pdr) bool {
+	return p.srcIface == other.srcIface &&
+		p.srcIfaceMask == other.srcIfaceMask &&
+		p.tunnelIP4Dst == other.tunnelIP4Dst &&
+		p.tunnelIP4DstMask == other.tunnelIP4DstMask &&
+		p.tunnelTEID == other.tunnelTEID &&
+		p.tunnelTEIDMask == other.tunnelTEIDMask &&
+		p.appFilter.srcIP == other.appFilter.srcIP &&
+		p.appFilter.srcIPMask == other.appFilter.srcIPMask &&
+		p.appFilter.dstIP == other.appFilter.dstIP &&
+		p.appFilter.dstIPMask == other.appFilter.dstIPMask &&
+		p.appFilter.proto == other.appFilter.proto &&
+		p.appFilter.protoMask == other.appFilter.protoMask &&
+		p.appFilter.srcPortRange.sameMatch(other.appFilter.srcPortRange) &&
+		p.appFilter.dstPortRange.sameMatch(other.appFilter.dstPortRange)
+}
+
 func (p pdr) String() string {
 	return fmt.Sprintf("PDR(id=%v, F-SEID=%v, srcIface=%v, tunnelIPv4Dst=%v/%x, "+
 		"tunnelTEID=%v/%x, ueAddress=%v, applicationFilter=%v, precedence=%v, F-SEID IP=%v, "+
-		"counterID=%v, farID=%v, qerIDs=%v, needDecap=%v, allocIPFlag=%v)",
+		"counterID=%v, farID=%v, qerIDs=%v, urrIDs=%v, needDecap=%v, allocIPFlag=%v)",
 		p.pdrID, p.fseID, p.srcIface, int2ip(p.tunnelIP4Dst), p.tunnelIP4DstMask,
 		p.tunnelTEID, p.tunnelTEIDMask, int2ip(p.ueAddress), p.appFilter, p.precedence,
-		p.fseidIP, p.ctrID, p.farID, p.qerIDList, p.needDecap, p.allocIPFlag)
+		p.fseidIP, p.ctrID, p.farID, p.qerIDList, p.urrIDList, p.needDecap, p.allocIPFlag)
 }
 
 func (p pdr) IsAppFilterEmpty() bool {
@@ -329,7 +411,30 @@ func (p pdr) IsDownlink() bool {
 	return p.srcIface == core
 }
 
-func (p *pdr) parseUEAddressIE(ueAddrIE *ie.IE, ippool *IPPool) error {
+// networkInstanceOf returns the Network Instance (the DNN) of a PDI, or "" when it has
+// none or it cannot be decoded.
+func networkInstanceOf(pdiIEs []*ie.IE) string {
+	for _, pdiIE := range pdiIEs {
+		if pdiIE.Type != ie.NetworkInstance {
+			continue
+		}
+
+		ni, err := pdiIE.NetworkInstanceHeuristic()
+		if err != nil {
+			logger.PfcpLog.Warnf("cannot decode the Network Instance of the PDI: %v", err)
+			return ""
+		}
+
+		return ni
+	}
+
+	return ""
+}
+
+// parseUEAddressIE reads the UE IP Address IE of a PDI. When it asks the UP function to
+// choose the address, the address comes from the pool of the PDI's Network Instance
+// (TS 29.244 clause 5.21.3.1).
+func (p *pdr) parseUEAddressIE(ueAddrIE *ie.IE, ippools *IPPools, networkInstance string) error {
 	var ueIP4 net.IP
 
 	ueIPaddr, err := ueAddrIE.UEIPAddress()
@@ -341,13 +446,16 @@ func (p *pdr) parseUEAddressIE(ueAddrIE *ie.IE, ippool *IPPool) error {
 		/* alloc IPV6 if CHV6 is enabled : TBD */
 		logger.PfcpLog.Infof("UPF should alloc UE IP for SEID %v. CHV4 flag set", p.fseID)
 
-		ueIP4, err = ippool.LookupOrAllocIP(p.fseID)
+		ueIP4, err = ippools.Allocate(networkInstance, p.fseID)
 		if err != nil {
-			logger.PfcpLog.Errorln("failed to allocate UE IP")
+			logger.PfcpLog.Errorf("failed to allocate UE IP for SEID %v, network instance %q: %v",
+				p.fseID, networkInstance, err)
+
 			return err
 		}
 
-		logger.PfcpLog.Debugln("found or allocated new IP", ueIP4, "from pool", ippool)
+		logger.PfcpLog.Debugf("found or allocated UE IP %v for SEID %v, network instance %q",
+			ueIP4, p.fseID, networkInstance)
 
 		p.allocIPFlag = true
 	} else {
@@ -394,6 +502,10 @@ func (p *pdr) parseFTEID(teidIE *ie.IE) error {
 	teid := fteid.TEID
 	if fteid.HasCh() {
 		p.UPAllocateFteid = true
+		if fteid.HasChID() {
+			p.chooseID = fteid.ChooseID
+			p.hasChooseID = true
+		}
 	} else if teid != 0 {
 		p.tunnelTEID = teid
 		p.tunnelTEIDMask = 0xFFFFFFFF
@@ -428,8 +540,8 @@ func (p *pdr) parseApplicationID(ie *ie.IE, appPFDs map[string]appPFD) error {
 			return errBadFilterDesc
 		}
 
-		if (p.srcIface == access && ipf.direction == "out") ||
-			(p.srcIface == core && ipf.direction == "in") {
+		if (p.srcIface == access && ipf.direction == filterDirectionOut) ||
+			(p.srcIface == core && ipf.direction == filterDirectionIn) {
 			logger.Debug("Found a matching flow description")
 
 			if ipf.proto != reservedProto {
@@ -451,8 +563,20 @@ func (p *pdr) parseApplicationID(ie *ie.IE, appPFDs map[string]appPFD) error {
 	return nil
 }
 
+// safeSDFFilter wraps i.SDFFilter() to convert the go-pfcp ≤ v0.0.24
+// slice-bounds panic into an ordinary error. SDFFilterFields.UnmarshalBinary
+// fails to validate FDLength against the remaining payload bytes.
+func safeSDFFilter(i *ie.IE) (fields *ie.SDFFilterFields, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("SDF Filter IE malformed (panic while parsing): %v", r)
+		}
+	}()
+	return i.SDFFilter()
+}
+
 func (p *pdr) parseSDFFilter(ie *ie.IE) error {
-	sdfFields, err := ie.SDFFilter()
+	sdfFields, err := safeSDFFilter(ie)
 	if err != nil {
 		return err
 	}
@@ -483,7 +607,7 @@ func (p *pdr) parseSDFFilter(ie *ie.IE) error {
 		p.appFilter.dstPortRange = ipf.dst.ports
 		p.appFilter.srcPortRange = ipf.src.ports
 
-		// FIXME: temporary workaround for SDF Filter,
+		// TODO: temporary workaround for SDF Filter,
 		//  remove once we meet spec compliance
 		if !p.appFilter.dstPortRange.isWildcardMatch() {
 			p.appFilter.srcPortRange = p.appFilter.dstPortRange
@@ -498,7 +622,7 @@ func (p *pdr) parseSDFFilter(ie *ie.IE) error {
 		p.appFilter.dstPortRange = ipf.src.ports
 		p.appFilter.srcPortRange = ipf.dst.ports
 
-		// FIXME: temporary workaround for SDF Filter,
+		// TODO: temporary workaround for SDF Filter,
 		//  remove once we meet spec compliance
 		if !p.appFilter.srcPortRange.isWildcardMatch() {
 			p.appFilter.dstPortRange = p.appFilter.srcPortRange
@@ -509,27 +633,10 @@ func (p *pdr) parseSDFFilter(ie *ie.IE) error {
 	return nil
 }
 
-func (p *pdr) parsePDI(pdiIEs []*ie.IE, appPFDs map[string]appPFD, ippool *IPPool) error {
-	for _, pdiIE := range pdiIEs {
-		switch pdiIE.Type {
-		case ie.UEIPAddress:
-			if err := p.parseUEAddressIE(pdiIE, ippool); err != nil {
-				logger.PfcpLog.Errorf("failed to parse UE Address IE: %v", err)
-				return err
-			}
-		case ie.SourceInterface:
-			if err := p.parseSourceInterfaceIE(pdiIE); err != nil {
-				logger.PfcpLog.Errorf("failed to parse Source Interface IE: %v", err)
-				return err
-			}
-		case ie.FTEID:
-			if err := p.parseFTEID(pdiIE); err != nil {
-				logger.PfcpLog.Errorf("failed to parse F-TEID IE: %v", err)
-				return err
-			}
-		}
+func (p *pdr) parsePDI(pdiIEs []*ie.IE, appPFDs map[string]appPFD, ippool *IPPools) error {
+	if err := p.processBasicPDI(pdiIEs, ippool); err != nil {
+		return err
 	}
-
 	// initialize application filter with UE address;
 	// it can be overwritten by parseSDFFilter() later.
 	if p.IsDownlink() && p.ueAddress != 0 {
@@ -559,60 +666,42 @@ func (p *pdr) parsePDI(pdiIEs []*ie.IE, appPFDs map[string]appPFD, ippool *IPPoo
 	return nil
 }
 
-func (p *pdr) parsePDR(ie1 *ie.IE, seid uint64, appPFDs map[string]appPFD, ippool *IPPool) error {
-	logger.PfcpLog.Infof("[parsePDR][Enter] SEID=%d IEType=%d", seid, ie1.Type)
+func (p *pdr) processBasicPDI(pdiIEs []*ie.IE, ippools *IPPools) error {
+	// The pool is chosen by the Network Instance IE, wherever it sits in the PDI.
+	networkInstance := networkInstanceOf(pdiIEs)
 
+	for _, pdiIE := range pdiIEs {
+		switch pdiIE.Type {
+		case ie.UEIPAddress:
+			if err := p.parseUEAddressIE(pdiIE, ippools, networkInstance); err != nil {
+				logger.PfcpLog.Errorf("failed to parse UE Address IE: %v", err)
+				return err
+			}
+		case ie.SourceInterface:
+			if err := p.parseSourceInterfaceIE(pdiIE); err != nil {
+				logger.PfcpLog.Errorf("failed to parse Source Interface IE: %v", err)
+				return err
+			}
+		case ie.FTEID:
+			if err := p.parseFTEID(pdiIE); err != nil {
+				logger.PfcpLog.Errorf("failed to parse F-TEID IE: %v", err)
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (p *pdr) parsePDR(ie1 *ie.IE, seid uint64, appPFDs map[string]appPFD, ippool *IPPools) error {
 	/* reset outerHeaderRemoval to begin with */
 	outerHeaderRemoval := uint8(0)
 	p.qerIDList = make([]uint32, 0)
 	p.fseID = seid
 
-	pdrID, err := ie1.PDRID()
+	pdrID, precedence, farID, outerHeaderRemoval, err := p.parseCorePDRFields(ie1, appPFDs, ippool)
 	if err != nil {
-		logger.PfcpLog.Errorln("could not read PDR ID!")
 		return err
 	}
-	logger.PfcpLog.Infof("[parsePDR] Parsed PDR ID=%d", pdrID)
-
-	precedence, err := ie1.Precedence()
-	if err != nil {
-		logger.PfcpLog.Errorln("could not read Precedence!")
-		return err
-	}
-	logger.PfcpLog.Infof("[parsePDR] Parsed Precedence=%d", precedence)
-
-	pdi, err := ie1.PDI()
-	if err != nil {
-		logger.PfcpLog.Errorln("could not read PDI!")
-		return err
-	}
-	logger.PfcpLog.Debugln("[parsePDR] Successfully parsed PDI")
-
-	res, err := ie1.OuterHeaderRemovalDescription()
-	if res == 0 && err == nil { // 0 == GTP-U/UDP/IPv4
-		outerHeaderRemoval = 1
-		logger.PfcpLog.Infof("[parsePDR] OuterHeaderRemoval enabled")
-	} else {
-		logger.PfcpLog.Debugf("[parsePDR] OuterHeaderRemoval not present or unsupported, res=%d err=%v", res, err)
-	}
-
-	err = p.parsePDI(pdi, appPFDs, ippool)
-	if err != nil {
-		if errors.Is(err, errBadFilterDesc) {
-			logger.PfcpLog.Warnf("[parsePDR] parsePDI returned bad filter description: %v", err)
-		} else {
-			logger.PfcpLog.Errorf("[parsePDR] parsePDI failed: %v", err)
-			return err
-		}
-	}
-	logger.PfcpLog.Debugln("[parsePDR] PDI parsed successfully")
-
-	farID, err := ie1.FARID()
-	if err != nil {
-		logger.PfcpLog.Errorln("could not read FAR ID!")
-		return err
-	}
-	logger.PfcpLog.Infof("[parsePDR] Parsed FAR ID=%d", farID)
 
 	/* Multiple instances of QERID can be present in CreatePDR/UpdatePDR
 	   go-pfcp currently support API to return list of QERIDs. So, we
@@ -623,52 +712,106 @@ func (p *pdr) parsePDR(ie1 *ie.IE, seid uint64, appPFDs map[string]appPFD, ippoo
 
 	switch ie1.Type {
 	case ie.CreatePDR:
-		logger.PfcpLog.Debugln("[parsePDR] Processing CreatePDR IE")
 		ies, errin = ie1.CreatePDR()
 		if errin != nil {
-			logger.PfcpLog.Errorf("[parsePDR] CreatePDR decode failed: %v", errin)
 			return errin
 		}
-
 	case ie.UpdatePDR:
-		logger.PfcpLog.Debugln("[parsePDR] Processing UpdatePDR IE")
 		ies, errin = ie1.UpdatePDR()
 		if errin != nil {
-			logger.PfcpLog.Errorf("[parsePDR] UpdatePDR decode failed: %v", errin)
 			return errin
 		}
-
-	default:
-		logger.PfcpLog.Warnf("[parsePDR] Unsupported IE type=%d", ie1.Type)
 	}
 
 	for _, x := range ies {
 		if x.Type == ie.QERID {
 			qerID, errRead := x.QERID()
 			if errRead != nil {
-				logger.PfcpLog.Errorln("[parsePDR] qerID read failed")
+				logger.PfcpLog.Errorln("qerID read failed")
+				continue
+			} else {
+				p.qerIDList = append(p.qerIDList, qerID)
+			}
+		}
+
+		if x.Type == ie.URRID {
+			urrID, errRead := x.URRID()
+			if errRead != nil {
+				return fmt.Errorf("PDR URR ID: %w", errRead)
+			}
+
+			// The URR IDs are the list of URRs associated with the PDR (Tables 7.5.2.2-1
+			// and 7.5.4.2-1); a URR listed twice is associated once, or the PDR's usage
+			// would be credited to it twice.
+			if slices.Contains(p.urrIDList, urrID) {
+				logger.PfcpLog.Errorf("PDR %d lists URR %d more than once; it is associated once", pdrID, urrID)
 				continue
 			}
 
-			logger.PfcpLog.Infof("[parsePDR] Parsed QER ID=%d", qerID)
-			p.qerIDList = append(p.qerIDList, qerID)
+			p.urrIDList = append(p.urrIDList, urrID)
+			p.hasURRIDs = true
 		}
 	}
+	/*qerID, err := ie1.QERID()
+	if err != nil {
+		logger.PfcpLog.Errorln("could not read QER ID!")
+	}*/
 
 	p.precedence = precedence
 	p.pdrID = uint32(pdrID)
 	p.farID = farID
+	/*p.qerID = qerID*/
 	p.needDecap = outerHeaderRemoval
 
-	logger.PfcpLog.Infof(
-		"[parsePDR][Exit] SEID=%d PDRID=%d FARID=%d Precedence=%d QERCount=%d NeedDecap=%d",
-		p.fseID,
-		p.pdrID,
-		p.farID,
-		p.precedence,
-		len(p.qerIDList),
-		p.needDecap,
-	)
-
 	return nil
+}
+
+func (p *pdr) parseCorePDRFields(
+	ie1 *ie.IE,
+	appPFDs map[string]appPFD,
+	ippool *IPPools,
+) (uint16, uint32, uint32, uint8, error) {
+	var outerHeaderRemoval uint8
+	pdrID, err := ie1.PDRID()
+	if err != nil {
+		logger.PfcpLog.Errorln("could not read PDR ID!")
+		return 0, 0, 0, 0, err
+	}
+
+	precedence, err := ie1.Precedence()
+	if err != nil {
+		logger.PfcpLog.Errorln("could not read Precedence!")
+		return 0, 0, 0, 0, err
+	}
+
+	pdi, err := ie1.PDI()
+	if err != nil {
+		logger.PfcpLog.Errorln("could not read PDI!")
+		return 0, 0, 0, 0, err
+	}
+
+	res, err := ie1.OuterHeaderRemovalDescription()
+	if res == 0 && err == nil { // 0 == GTP-U/UDP/IPv4
+		outerHeaderRemoval = 1
+	}
+
+	err = p.parsePDI(pdi, appPFDs, ippool)
+	if err != nil && !errors.Is(err, errBadFilterDesc) {
+		return 0, 0, 0, 0, err
+	}
+
+	// The datapath matches ports as ternary rules, and expands a port range into several
+	// of them only on one side. Refused here, a PDR it cannot expand never reaches the
+	// datapath: refused there, its add fails and so does every delete that names it --
+	// which keeps the message's rollback from being confirmed, and with it the UE address.
+	if _, err = CreatePortRangeCartesianProduct(p.appFilter.srcPortRange, p.appFilter.dstPortRange); err != nil {
+		return 0, 0, 0, 0, &pdrNotProgrammable{pdrID: pdrID, err: err}
+	}
+
+	farID, err := ie1.FARID()
+	if err != nil {
+		logger.PfcpLog.Errorln("could not read FAR ID!")
+		return 0, 0, 0, 0, err
+	}
+	return pdrID, precedence, farID, outerHeaderRemoval, nil
 }

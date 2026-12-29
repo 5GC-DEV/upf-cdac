@@ -9,17 +9,17 @@ import logging
 import signal
 import sys
 import time
-import errno
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from queue import Queue
+from socket import AF_INET, if_indextoname
 from threading import Lock, Thread
-from typing import Dict, List, Optional, Tuple
-from pyroute2.netlink.rtnl.rtmsg import rtmsg
-from pyroute2.netlink.rtnl.ndmsg import ndmsg
-from pybess.bess import BESS
+
+from pybess.bess import *
 from pyroute2 import NDB, IPRoute
+from pyroute2.netlink.rtnl.ndmsg import ndmsg
+from pyroute2.netlink.rtnl.rtmsg import rtmsg
 from scapy.all import ICMP, IP, send
-from socket import AF_INET
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 logging.basicConfig(format=LOG_FORMAT, level=logging.INFO)
@@ -34,16 +34,32 @@ KEY_INTERFACE = "RTA_OIF"
 KEY_DESTINATION_IP = "RTA_DST"
 KEY_DESTINATION_GATEWAY_IP = "RTA_GATEWAY"
 KEY_DESTINATION_PREFIX_LENGTH = "dst_len"
+KEY_ROUTE_TYPE = "type"
+KEY_ROUTE_TABLE = "table"
+KEY_ROUTE_SCOPE = "scope"
+RTN_UNICAST = 1
+ROUTE_TABLE_LOCAL = 255
+ROUTE_SCOPE_HOST = (254, "host")
+MAX_ON_LINK_NEIGHBORS_PER_NETWORK = 512
+IPV4_HOST_PREFIX_LEN = 32
+
+OnLinkNetworks = dict[str, dict[ipaddress.IPv4Network, set[str]]]
 
 
 @dataclass
 class RouteEntry:
-    """A representation of a neighbor in route entry."""
+    """A representation of a neighbor in route entry.
 
-    next_hop_ip: Optional[str] = field(default=None)
-    interface: Optional[str] = field(default=None)
-    dest_prefix: Optional[str] = field(default=None)
+    on_link marks a route with no gateway, whose network is attached to the
+    interface. next_hop_ip is None on such an entry; the host entries derived
+    from it each carry their own next hop.
+    """
+
+    next_hop_ip: str | None = field(default=None)
+    interface: str | None = field(default=None)
+    dest_prefix: str | None = field(default=None)
     prefix_len: int = field(default=0)
+    on_link: bool = field(default=False)
 
 
 @dataclass
@@ -51,8 +67,12 @@ class NeighborEntry:
     """A representation of a neighbor in neighbor cache."""
 
     gate_idx: int = field(default=0)
-    mac_address: Optional[str] = field(default=None)
+    mac_address: str | None = field(default=None)
     route_count: int = field(default=0)
+
+
+class BessControllerError(Exception):
+    """Raised when the BESS controller fails to perform an operation."""
 
 
 class BessController:
@@ -85,14 +105,13 @@ class BessController:
                 time.sleep(self.SLEEP_S)
             except Exception as e:
                 logger.exception("Error connecting to BESS daemon")
-                raise Exception("BESS connection failure.", e)
+                raise BessControllerError("BESS connection failure.") from e
             else:
                 logger.info("Connected to BESS daemon")
                 return bess
-        else:
-            raise Exception(
-                "BESS connection failure after {} attempts.".format(self.MAX_RETRIES)
-            )
+        raise BessControllerError(
+            f"BESS connection failure after {self.MAX_RETRIES} attempts."
+        )
 
     def add_route_to_module(
         self, route_entry: RouteEntry, gate_idx: int, module_name: str
@@ -137,12 +156,8 @@ class BessController:
             finally:
                 self._bess.resume_all()
         else:
-            raise Exception(
-                "BESS route entry ({}/{}) insertion failure in module {}".format(
-                    route_entry.dest_prefix,
-                    route_entry.prefix_len,
-                    module_name,
-                )
+            raise BessControllerError(
+                f"BESS route entry ({route_entry.dest_prefix}/{route_entry.prefix_len}) insertion failure in module {module_name}"
             )
 
     def delete_module_route_entry(self, route_entry: RouteEntry) -> None:
@@ -177,12 +192,8 @@ class BessController:
             finally:
                 self._bess.resume_all()
         else:
-            raise Exception(
-                "BESS route entry ({}/{}) deletion failure in module {}".format(
-                    route_entry.dest_prefix,
-                    route_entry.prefix_len,
-                    route_module,
-                )
+            raise BessControllerError(
+                f"BESS route entry ({route_entry.dest_prefix}/{route_entry.prefix_len}) deletion failure in module {route_module}"
             )
 
     def create_module(
@@ -208,8 +219,8 @@ class BessController:
                     logger.error("Module %s already exists", module_name)
                     break
                 else:
-                    raise Exception(
-                        "Unknown error when inserting {}: {}".format(module_name, e)
+                    raise BessControllerError(
+                        f"Unknown error when inserting {module_name}: {e}"
                     )
             except Exception:
                 logger.exception(
@@ -224,7 +235,7 @@ class BessController:
             finally:
                 self._bess.resume_all()
         else:
-            raise Exception("BESS module {} creation failure.".format(module_name))
+            raise BessControllerError(f"BESS module {module_name} creation failure.")
 
     def link_modules(self, module, next_module, ogate, igate) -> None:
         """Links two BESS modules together.
@@ -245,7 +256,9 @@ class BessController:
                     logger.error("Got code EBUSY. Retrying in %i secs...", self.SLEEP_S)
                     time.sleep(self.SLEEP_S)
                 else:
-                    raise Exception("Unknown error when linking modules: {}".format(e))
+                    raise BessControllerError(
+                        f"Unknown error when linking modules: {e}"
+                    )
             except Exception:
                 logger.exception(
                     "Error linking module: %s:%i->%i/%s. Retrying in %s secs...",
@@ -268,10 +281,8 @@ class BessController:
             finally:
                 self._bess.resume_all()
         else:
-            raise Exception(
-                "BESS module connection ({}:{}->{}:{}) failure.".format(
-                    module, ogate, igate, next_module
-                )
+            raise BessControllerError(
+                f"BESS module connection ({module}:{ogate}->{igate}:{next_module}) failure."
             )
 
     def delete_module(self, module_name: str) -> None:
@@ -297,7 +308,7 @@ class BessController:
             finally:
                 self._bess.resume_all()
         else:
-            raise Exception("Module {} deletion failure.".format(module_name))
+            raise BessControllerError(f"Module {module_name} deletion failure.")
 
 
 class RouteController:
@@ -313,7 +324,7 @@ class RouteController:
         bess_controller: BessController,
         ndb: NDB,
         ipr: IPRoute,
-        interfaces: List[str],
+        interfaces: list[str],
     ):
         """
         Initializes the route controller.
@@ -326,16 +337,27 @@ class RouteController:
             interfaces: list of interfaces
 
         Attributes:
-            _unresolved_arp_queries_cache (dict[str, RouteEntry]):
-                A cache to store unresolved ARP queries.
+            _unresolved_arp_queries_cache (dict[tuple[str, str, int], RouteEntry]):
+                Routes waiting for their next hop's MAC address, by
+                interface, prefix and prefix length. Several can wait for
+                the same next hop.
             _neighbor_cache (dict[str, RouteEntry]):
                 A cache to keep track of entries add in Bess.
             _module_gate_count_cache (Dict[str, int]):
                 A cache for counting module gate occurrences.
+            _on_link_networks (OnLinkNetworks): Attached networks and the
+                hosts programmed for each.
+            _netlink_events (Queue):
+                Netlink events waiting to be handled by the event thread.
+            _programmed_routes (dict[tuple[str, str, int], str]):
+                The next hop of each route added in BESS, by interface,
+                prefix and prefix length.
         """
-        self._unresolved_arp_queries_cache: Dict[str, RouteEntry] = {}
-        self._neighbor_cache: Dict[str, NeighborEntry] = {}
-        self._module_gate_count_cache: Dict[str, int] = defaultdict(lambda: 0)
+        self._unresolved_arp_queries_cache: dict[tuple[str, str, int], RouteEntry] = {}
+        self._neighbor_cache: dict[str, NeighborEntry] = {}
+        self._module_gate_count_cache: dict[str, int] = defaultdict(lambda: 0)
+        self._on_link_networks: OnLinkNetworks = defaultdict(dict)
+        self._programmed_routes: dict[tuple[str, str, int], str] = {}
 
         self._lock = Lock()
 
@@ -346,9 +368,33 @@ class RouteController:
             target=self._ping_missing_entries, daemon=True
         )
         self._interfaces = interfaces
+        self._netlink_events: Queue = Queue()
+        self._netlink_event_thread = Thread(
+            target=self._handle_netlink_events, daemon=True
+        )
+
+    def start(self) -> None:
+        """Starts following the kernel's routes and neighbors.
+
+        The handlers are registered before the routes are read, so that a
+        change made while they are read is not missed; until the event thread
+        starts, those changes are only queued. The event thread then applies
+        them after the routes that were read, in the order they happened, so a
+        route deleted after it was read is deleted again. A change that the
+        read already reflected is applied a second time, which is why adding
+        or deleting a route has no effect when it is already done.
+        """
+        self.register_handlers()
+        self.bootstrap_routes()
+        self.start_handling_netlink_events()
+        self.start_pinging_missing_entries()
 
     def register_handlers(self) -> None:
-        """Register handler functions."""
+        """Register handler functions.
+
+        Events are queued from then on, and handled once
+        start_handling_netlink_events has been called.
+        """
         self._ndb.task_manager.register_handler(
             rtmsg,
             self._netlink_route_handler,
@@ -358,6 +404,12 @@ class RouteController:
             self._netlink_neighbor_handler,
         )
         logger.info("Registered netlink event handlers...")
+
+    def start_handling_netlink_events(self) -> None:
+        """Starts the thread that handles queued netlink events."""
+        if not self._netlink_event_thread.is_alive():
+            self._netlink_event_thread.start()
+            logger.info("Netlink event thread started")
 
     def start_pinging_missing_entries(self) -> None:
         """Starts a new thread for ping missing entries."""
@@ -369,10 +421,11 @@ class RouteController:
         """Goes through all routes and handles new ones."""
         routes = self._ipr.get_routes(family=AF_INET)
         for route in routes:
-            if route["event"] == KEY_NEW_ROUTE_ACTION:
-                if route_entry := self._parse_route_entry_msg(route):
-                    with self._lock:
-                        self.add_new_route_entry(route_entry)
+            if route["event"] == KEY_NEW_ROUTE_ACTION and (
+                route_entry := self._parse_route_entry_msg(route)
+            ):
+                with self._lock:
+                    self.add_new_route_entry(route_entry)
 
     def add_new_route_entry(self, route_entry: RouteEntry) -> None:
         """Handles a new route entry.
@@ -380,7 +433,27 @@ class RouteController:
         Args:
             route_entry (RouteEntry): The route entry.
         """
+        # This route replaces any version of it still waiting for a next hop,
+        # an attached network included: if the old next hop resolved later, the
+        # route would be installed through it although the kernel no longer has
+        # it. A gateway route is checked for IPv4 first, since an IPv6 default
+        # route parses to the IPv4 default's key. An attached network is never
+        # a default route, so its key cannot be shared that way.
+        if route_entry.on_link or validate_ipv4(route_entry.next_hop_ip):
+            self._unresolved_arp_queries_cache.pop(route_key(route_entry), None)
+
+        if route_entry.on_link:
+            self._add_on_link_network(route_entry)
+            return
+
         if not validate_ipv4(route_entry.next_hop_ip):
+            return
+        # Short-circuit so an already programmed route is not probed for;
+        # _add_neighbor holds the guard that keeps the install itself unique.
+        if self._programmed_routes.get(route_key(route_entry)) == (
+            route_entry.next_hop_ip
+        ):
+            logger.info("Route entry %s already added in BESS", route_entry)
             return
         if not (next_hop_mac := fetch_mac(self._ndb, route_entry.next_hop_ip)):
             logger.info(
@@ -392,7 +465,172 @@ class RouteController:
 
         self._add_neighbor(route_entry, next_hop_mac)
 
-    def _add_neighbor(self, route_entry: RouteEntry, next_hop_mac: str) -> None:
+    def _add_on_link_network(self, route_entry: RouteEntry) -> None:
+        """Registers a network attached to a watched interface.
+
+        The datapath stamps one MAC per gate, so an attached network cannot be
+        a single route: every host on it answers with its own MAC. It is
+        carried as one route per host. Hosts already in the neighbor table are
+        programmed here; later arrivals come through the neighbor handler.
+
+        Args:
+            route_entry (RouteEntry): The attached network.
+        """
+        network = self._parse_network(route_entry)
+        if network is None or route_entry.interface is None:
+            return
+
+        networks = self._on_link_networks[route_entry.interface]
+        if network in networks:
+            logger.debug(
+                "Attached network %s on %s already known",
+                network,
+                route_entry.interface,
+            )
+            return
+
+        networks[network] = set()
+        logger.info(
+            "Attached network %s on %s: programming one route per host",
+            network,
+            route_entry.interface,
+        )
+        for host_ip, host_mac in self._neighbors_on(route_entry.interface):
+            self._add_on_link_host(route_entry.interface, host_ip, host_mac)
+
+    def _add_on_link_host(self, interface: str, host_ip: str, host_mac: str) -> bool:
+        """Programs a host route for an address on an attached network.
+
+        The MAC is supplied rather than looked up: both callers already have
+        it, and resolving one here would reach send_ping -- scapy, holding the
+        lock that the next netlink event needs -- and every queued event would
+        wait behind it. Hosts per network are capped, since one host costs one
+        gate.
+
+        Args:
+            interface (str): The interface the host is attached to.
+            host_ip (str): The host's address.
+            host_mac (str): The host's MAC address.
+
+        Returns:
+            bool: True if the host's route was installed. False if it is on no
+                attached network here, is already recorded, the network is at
+                its limit, or the route could not be installed.
+        """
+        if not validate_ipv4(host_ip):
+            return False
+
+        network = self._on_link_network_for(interface, host_ip)
+        if network is None:
+            return False
+
+        hosts = self._on_link_networks[interface][network]
+        if host_ip in hosts:
+            return False
+        if len(hosts) >= MAX_ON_LINK_NEIGHBORS_PER_NETWORK:
+            logger.error(
+                "Attached network %s on %s already has %i host routes; not adding %s. "
+                "Traffic to hosts beyond this limit is dropped by the datapath. "
+                "Raise MAX_ON_LINK_NEIGHBORS_PER_NETWORK if this network really is "
+                "this busy.",
+                network,
+                interface,
+                len(hosts),
+                host_ip,
+            )
+            return False
+
+        # Recorded only once installed. A host recorded against a route that
+        # never landed is refused as known by every later neighbor event, so
+        # the route would stay missing -- the silent failure this change is
+        # here to remove.
+        if not self._add_neighbor(
+            RouteEntry(
+                dest_prefix=host_ip,
+                next_hop_ip=host_ip,
+                interface=interface,
+                prefix_len=IPV4_HOST_PREFIX_LEN,
+            ),
+            host_mac,
+        ):
+            logger.error(
+                "Could not install the host route for %s on %s; leaving it "
+                "unrecorded so a later neighbor event retries it",
+                host_ip,
+                network,
+            )
+            return False
+
+        hosts.add(host_ip)
+        return True
+
+    def _on_link_network_for(
+        self, interface: str, host_ip: str
+    ) -> ipaddress.IPv4Network | None:
+        """Finds the attached network on interface that contains host_ip."""
+        if interface not in self._on_link_networks:
+            return None
+        try:
+            address = ipaddress.ip_address(host_ip)
+        except ValueError:
+            return None
+        for network in self._on_link_networks[interface]:
+            if address in network:
+                return network
+        return None
+
+    def _neighbors_on(self, interface: str) -> list[tuple[str, str]]:
+        """Lists the addresses the kernel has resolved on an interface.
+
+        The dump covers every family. An IPv6 neighbor needs no filtering: it
+        cannot match an IPv4 network, which is False rather than an error.
+
+        Returns:
+            list[tuple[str, str]]: Address and MAC for each resolved neighbor.
+        """
+        found: list[tuple[str, str]] = []
+        try:
+            neighbors = self._ndb.neighbours.dump()
+        except Exception:
+            logger.exception("Error reading the neighbor table")
+            return found
+        for neighbor in neighbors:
+            try:
+                if not neighbor["lladdr"]:
+                    continue
+                if self._interface_name(neighbor["ifindex"]) != interface:
+                    continue
+                found.append((neighbor["dst"], neighbor["lladdr"]))
+            except (KeyError, TypeError):
+                continue
+        return found
+
+    @staticmethod
+    def _interface_name(interface_index) -> str | None:
+        """Resolves an interface index to its name.
+
+        Deliberately not an NDB lookup. NDB answers a query only once its own
+        event thread is free, and this used to run on that thread; the netlink
+        event thread handles the event now, but if_indextoname answers from
+        the C library without reaching NDB at all, so it stays.
+        """
+        try:
+            return if_indextoname(int(interface_index))
+        except (OSError, ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _parse_network(route_entry: RouteEntry) -> ipaddress.IPv4Network | None:
+        """Builds the network a route entry describes."""
+        try:
+            return ipaddress.ip_network(
+                f"{route_entry.dest_prefix}/{route_entry.prefix_len}", strict=False
+            )
+        except (ValueError, TypeError):
+            logger.error("Could not read the network from route entry %s", route_entry)
+            return None
+
+    def _add_neighbor(self, route_entry: RouteEntry, next_hop_mac: str) -> bool:
         """Adds the route in BESS module.
 
         Creates required BESS modules.
@@ -400,7 +638,44 @@ class RouteController:
         Args:
             route_entry (RouteEntry)
             next_hop_mac (str): The MAC address of the next hop.
+
+        Returns:
+            bool: True if the route is in the route module, whether this call
+                put it there or found it already recorded.
         """
+        # Every path that installs a route comes through here, including a next
+        # hop resolving under add_unresolved_new_neighbor, so the ledger is
+        # checked here rather than only in add_new_route_entry. Installing a
+        # route twice would count it twice against its next hop, and one
+        # delete would then leave the next hop's Update module and gate.
+        if self._programmed_routes.get(route_key(route_entry)) == (
+            route_entry.next_hop_ip
+        ):
+            logger.info("Route entry %s already added in BESS", route_entry)
+            return True
+
+        # The route is in BESS through a different next hop: an `ip route
+        # replace`, or a move among the events replayed from the route read.
+        # The old next hop has to be released before the new one takes the
+        # key, or its reference is never given back.
+        if route_key(route_entry) in self._programmed_routes:
+            logger.info(
+                "Route entry %s moved next hop; releasing the previous one",
+                route_entry,
+            )
+            self._release_programmed_route(route_entry)
+            # A delete BESS refused leaves the route in the ledger. Installing
+            # over it would overwrite the entry and leave the old next hop
+            # counted for a route it no longer carries, so stop and let the
+            # next event try again.
+            if route_key(route_entry) in self._programmed_routes:
+                logger.error(
+                    "Could not release the previous next hop of %s; "
+                    "not moving the route",
+                    route_entry,
+                )
+                return False
+
         if route_entry.interface is not None:
             route_module_name = get_route_module_name(route_entry.interface)
             gate_idx = self._get_gate_idx(route_entry, route_module_name)
@@ -413,7 +688,12 @@ class RouteController:
 
             except Exception:
                 logger.exception("Error adding route entry to BESS: %s", route_entry)
-                return
+                return False
+
+            if route_entry.next_hop_ip is not None:
+                self._programmed_routes[route_key(route_entry)] = (
+                    route_entry.next_hop_ip
+                )
 
             if route_entry.next_hop_ip is not None:
                 if not self._neighbor_cache.get(route_entry.next_hop_ip):
@@ -444,8 +724,10 @@ class RouteController:
                 self._neighbor_cache[route_entry.next_hop_ip].route_count += 1
             else:
                 logger.warning("next_hop_ip is None, cannot add neighbor")
-        else:
-            logger.warning("interface is None, cannot get route module name")
+            return True
+
+        logger.warning("interface is None, cannot get route module name")
+        return False
 
     def _create_update_module(
         self,
@@ -472,22 +754,44 @@ class RouteController:
     def add_unresolved_new_neighbor(self, netlink_message: dict) -> None:
         """Handle new neighbor event.
 
-        It will add the neighbor if it was in the unresolved ARP queries cache.
+        Adds every route that was waiting for this neighbor's MAC address. A
+        neighbor on a network attached to a watched interface is reached
+        directly and gets a route of its own as well.
 
         Args:
             netlink_message (dict): The netlink message.
         """
         attr_dict = dict(netlink_message["attrs"])
-        route_entry = self._unresolved_arp_queries_cache.get(
-            attr_dict[KEY_NETWORK_LAYER_DEST_ADDR]
-        )
-        gateway_mac = attr_dict[KEY_LINK_LAYER_ADDRESS]
-        if route_entry:
-            self._add_neighbor(route_entry, gateway_mac)
-            if route_entry.next_hop_ip is not None:
-                del self._unresolved_arp_queries_cache[route_entry.next_hop_ip]
-            else:
-                logger.warning("next_hop_ip is None, cannot delete from cache")
+        neighbor_ip = attr_dict.get(KEY_NETWORK_LAYER_DEST_ADDR)
+        gateway_mac = attr_dict.get(KEY_LINK_LAYER_ADDRESS)
+        if not neighbor_ip or not gateway_mac:
+            # The kernel reports a neighbor it is resolving, or failed to
+            # resolve, without a MAC address; its routes keep waiting.
+            return
+        # Each route leaves the queue before it is added, so releasing a next
+        # hop it is moving off cannot cancel the route being resolved -- the
+        # entry the release in #1379 was separated to spare.
+        waiting = [
+            key
+            for key, route_entry in self._unresolved_arp_queries_cache.items()
+            if route_entry.next_hop_ip == neighbor_ip
+        ]
+        for key in waiting:
+            self._add_neighbor(self._unresolved_arp_queries_cache.pop(key), gateway_mac)
+
+        # Both, rather than one or the other: a gateway can itself be a host on
+        # an attached network, and resolving it answers only the routes that
+        # were waiting on it. Its own address still needs a host route, and
+        # shares the gate just resolved for it.
+        interface = self._interface_name(netlink_message.get("ifindex"))
+        if interface is None:
+            return
+        if self._add_on_link_host(interface, neighbor_ip, gateway_mac):
+            logger.info(
+                "Host %s appeared on attached network via %s: route added",
+                neighbor_ip,
+                interface,
+            )
 
     def _create_module_links(
         self,
@@ -529,7 +833,52 @@ class RouteController:
             return
 
     def delete_route_entry(self, route_entry: RouteEntry) -> None:
-        """Deletes a route entry from BESS and the neighbor cache."""
+        """Deletes a route entry from BESS and the neighbor cache.
+
+        An attached network is not in BESS itself -- the host routes derived
+        from it are -- so it is removed before the ledger is consulted, and
+        each host route it withdraws comes back through here and is found.
+
+        A route that is not in BESS is left alone: deleting it would release
+        its next hop, which other routes may still use. A route BESS refuses
+        to drop stays in the ledger so the next delete tries again, and a
+        route still waiting for its next hop is taken off that queue.
+        """
+        if route_entry.on_link:
+            self._delete_on_link_network(route_entry)
+            return
+
+        # A default route has no RTA_DST, so an IPv6 one parses to 0.0.0.0/0
+        # and shares the IPv4 default's key. Neither cache may be reached with
+        # it: the key would match and the recorded next hop be substituted.
+        if not validate_ipv4(route_entry.next_hop_ip):
+            return
+
+        key = route_key(route_entry)
+        # A route deleted while it waits for its next hop's MAC must not be
+        # installed when that next hop resolves. start() replays the events
+        # from the route read, so a delete can now follow an add of a route
+        # whose next hop is unresolved, which was unreachable while the routes
+        # were read before the handlers were registered.
+        if self._unresolved_arp_queries_cache.pop(key, None) is not None:
+            logger.info(
+                "Route entry %s deleted while waiting for its next hop", route_entry
+            )
+        self._release_programmed_route(route_entry)
+
+    def _release_programmed_route(self, route_entry: RouteEntry) -> None:
+        """Deletes a route from BESS and releases the next hop it was added with.
+
+        Kept apart from delete_route_entry so a route moving to another next hop
+        can release the old one without cancelling the route waiting to replace
+        it, which is the entry being resolved.
+        """
+        key = route_key(route_entry)
+        if (programmed_next_hop := self._programmed_routes.get(key)) is None:
+            logger.info("Route entry %s is not in BESS", route_entry)
+            return
+        # Release the next hop the route was added with.
+        route_entry = replace(route_entry, next_hop_ip=programmed_next_hop)
         if route_entry.next_hop_ip is not None:
             if next_hop := self._neighbor_cache.get(route_entry.next_hop_ip):
                 try:
@@ -538,6 +887,10 @@ class RouteController:
                     logger.exception("Error deleting route entry %s", route_entry)
                     return
 
+                # Dropped from the ledger only once BESS has dropped the
+                # route, so a delete that failed is retried rather than
+                # reported as a route that was never there.
+                del self._programmed_routes[key]
                 next_hop.route_count -= 1
 
                 if next_hop.route_count == 0:
@@ -563,9 +916,13 @@ class RouteController:
                             del self._neighbor_cache[route_entry.next_hop_ip]
                             logger.info("Deleted item from neighbor cache")
                         else:
-                            logger.warning("MAC address is None, cannot get update module name")
+                            logger.warning(
+                                "MAC address is None, cannot get update module name"
+                            )
                     else:
-                        logger.warning("Interface is None, cannot get route module name")
+                        logger.warning(
+                            "Interface is None, cannot get route module name"
+                        )
                 else:
                     logger.info(
                         "Route count for %s decremented to %i",
@@ -578,6 +935,42 @@ class RouteController:
         else:
             logger.warning("next_hop_ip is None, cannot delete route entry")
 
+    def _delete_on_link_network(self, route_entry: RouteEntry) -> None:
+        """Removes an attached network and the host routes derived from it.
+
+        Only the network going away withdraws a host route, never the host
+        falling quiet: a neighbor entry ages out when unused, and withdrawing
+        on that basis would drop the next traffic to it. A stale MAC is
+        re-resolved by the existing probe path.
+
+        Args:
+            route_entry (RouteEntry): The attached network being removed.
+        """
+        network = self._parse_network(route_entry)
+        if network is None or route_entry.interface is None:
+            return
+
+        hosts = self._on_link_networks.get(route_entry.interface, {}).pop(network, None)
+        if hosts is None:
+            logger.info("Attached network %s was not known", network)
+            return
+
+        logger.info(
+            "Attached network %s on %s removed: dropping %i host routes",
+            network,
+            route_entry.interface,
+            len(hosts),
+        )
+        for host_ip in hosts:
+            self.delete_route_entry(
+                RouteEntry(
+                    dest_prefix=host_ip,
+                    next_hop_ip=host_ip,
+                    interface=route_entry.interface,
+                    prefix_len=IPV4_HOST_PREFIX_LEN,
+                )
+            )
+
     def _ping_missing_entries(self):
         """Pings missing entries every 10 seconds.
 
@@ -586,13 +979,18 @@ class RouteController:
         """
         while True:
             with self._lock:
-                missing_arp_entries = list(self._unresolved_arp_queries_cache.keys())
+                missing_arp_entries = sorted(
+                    {
+                        route_entry.next_hop_ip
+                        for route_entry in self._unresolved_arp_queries_cache.values()
+                    }
+                )
                 logger.info("Missing ARP entries: %s", missing_arp_entries)
             for ip in missing_arp_entries:
                 try:
                     send_ping(ip)
-                except Exception as e:
-                    logger.exception("Error when pinging %s: %s", ip, e)
+                except Exception:
+                    logger.exception("Error when pinging %s", ip)
             logger.info("Finished pinging missing ARP entries. Sleeping...")
             time.sleep(10)
 
@@ -604,7 +1002,7 @@ class RouteController:
             route_entry (NeighborEntry): The neighbor entry.
         """
         if route_entry.next_hop_ip is not None:
-            self._unresolved_arp_queries_cache[route_entry.next_hop_ip] = route_entry
+            self._unresolved_arp_queries_cache[route_key(route_entry)] = route_entry
             logger.info("Adding entry %s in arp table by pinging", route_entry)
             send_ping(route_entry.next_hop_ip)
         else:
@@ -630,11 +1028,49 @@ class RouteController:
         return self._module_gate_count_cache[module_name]
 
     async def _netlink_neighbor_handler(self, *args, **kwargs) -> None:
-        """Listens for netlink neighbor events and handles them (async for pyroute2 compatibility)."""
-        netlink_message = args[-1] if len(args) > 0 else kwargs.get('netlink_message')
+        """Queues a netlink neighbor event (async for pyroute2 compatibility).
+
+        See _netlink_route_handler for why the event is not handled here.
+        """
+        self._queue_netlink_event(self._handle_neighbor_event, "neighbor", args, kwargs)
+
+    async def _netlink_route_handler(self, *args, **kwargs) -> None:
+        """Queues a netlink route event (async for pyroute2 compatibility).
+
+        NDB runs this on its event loop thread, which is also the thread that
+        answers NDB queries. Handling the event here would query NDB from that
+        thread -- the interface name in _parse_route_entry_msg, the neighbor
+        table in fetch_mac -- and such a query waits for the loop to be free,
+        which it never is again: the handler never returns, and NDB delivers
+        no further event. The first route change after startup would then be
+        the only one ever seen, and it would not be programmed either. So the
+        event is queued and handled on the netlink event thread.
+        """
+        self._queue_netlink_event(self._handle_route_event, "route", args, kwargs)
+
+    def _queue_netlink_event(self, handle, kind: str, args, kwargs) -> None:
+        """Queues a netlink message from an NDB handler for handle."""
+        netlink_message = args[-1] if len(args) > 0 else kwargs.get("netlink_message")
         if netlink_message is None:
-            logger.error("No netlink message received in neighbor handler.")
+            logger.error("No netlink message received in %s handler.", kind)
             return
+        self._netlink_events.put((handle, netlink_message))
+
+    def _handle_netlink_events(self) -> None:
+        """Handles queued netlink events, one at a time and in order.
+
+        Runs on its own thread, so querying NDB and reaching BESS here holds up
+        neither NDB nor the delivery of later events.
+        """
+        while True:
+            handle, netlink_message = self._netlink_events.get()
+            try:
+                handle(netlink_message)
+            except Exception:
+                logger.exception("Error handling netlink event %s", netlink_message)
+
+    def _handle_neighbor_event(self, netlink_message) -> None:
+        """Handles a netlink neighbor event."""
         try:
             event = netlink_message.get("event")
         except Exception:
@@ -647,15 +1083,11 @@ class RouteController:
             with self._lock:
                 self.add_unresolved_new_neighbor(netlink_message)
 
-    async def _netlink_route_handler(self, *args, **kwargs) -> None:
-        """Listens for netlink route events and handles them (async for pyroute2 compatibility)."""
-        netlink_message = args[-1] if len(args) > 0 else kwargs.get('netlink_message')
-        if netlink_message is None:
-            logger.error("No netlink message received in route handler.")
-            return
+    def _handle_route_event(self, netlink_message) -> None:
+        """Handles a netlink route event."""
         try:
             event = netlink_message.get("event")
-        except Exception:
+        except (KeyError, AttributeError, TypeError):
             logger.error("Netlink message does not include an event.")
             return
 
@@ -685,17 +1117,21 @@ class RouteController:
 
     def reconfigure(self, number: int) -> None:
         """Reconfigures the route controller.
-        Clears caches and bootstraps routes.
+        Clears caches and bootstraps routes. Attached networks are cleared
+        too: a reload has recreated the BESS modules, so their host routes
+        have to be programmed again.
         """
         with self._lock:
             self._unresolved_arp_queries_cache.clear()
             self._neighbor_cache.clear()
             self._module_gate_count_cache.clear()
+            self._on_link_networks.clear()
+            self._programmed_routes.clear()
         self.bootstrap_routes()
         signal.pause()
         logger.info("Received: %i reconfigured", number)
 
-    def _parse_route_entry_msg(self, route_entry: dict) -> Optional[RouteEntry]:
+    def _parse_route_entry_msg(self, route_entry: dict) -> RouteEntry | None:
         """Parses a route entry message.
         If the entry passes the checks, it is returned as a RouteEntry object.
 
@@ -711,7 +1147,9 @@ class RouteController:
             logger.exception("Error parsing route entry message")
             return None
 
-        if not (next_hop_ip := attr_dict.get(KEY_DESTINATION_GATEWAY_IP)):
+        next_hop_ip = attr_dict.get(KEY_DESTINATION_GATEWAY_IP)
+        on_link = not next_hop_ip
+        if on_link and not self._is_on_link_candidate(route_entry):
             return None
 
         if not attr_dict.get(KEY_INTERFACE):
@@ -746,7 +1184,42 @@ class RouteController:
             next_hop_ip=next_hop_ip,
             interface=interface,
             prefix_len=route_entry[KEY_DESTINATION_PREFIX_LENGTH],
+            on_link=on_link,
         )
+
+    @staticmethod
+    def _is_on_link_candidate(route_entry: dict) -> bool:
+        """Reports whether a gateway-less route describes an attached network.
+
+        The kernel's own local and broadcast entries have no gateway either,
+        and programming them would point the datapath at addresses the host
+        answers for itself. Three signals tell them apart -- the local table,
+        a non-unicast type, and host scope -- each acted on only when present,
+        so none has to be trusted alone. A gateway-less default route is not
+        an attached network either.
+
+        Args:
+            route_entry (dict): A netlink route entry message.
+
+        Returns:
+            bool: True if the route describes an attached network.
+        """
+        if route_entry.get(KEY_ROUTE_TABLE) == ROUTE_TABLE_LOCAL:
+            return False
+        if route_entry.get(KEY_ROUTE_TYPE, RTN_UNICAST) != RTN_UNICAST:
+            return False
+        if route_entry.get(KEY_ROUTE_SCOPE) in ROUTE_SCOPE_HOST:
+            return False
+        return bool(route_entry.get(KEY_DESTINATION_PREFIX_LENGTH))
+
+
+def route_key(route_entry: RouteEntry) -> tuple[str, str, int]:
+    """Identifies a route in BESS: its interface, prefix and prefix length."""
+    return (
+        str(route_entry.interface),
+        str(route_entry.dest_prefix),
+        int(route_entry.prefix_len),
+    )
 
 
 def get_route_module_name(interface_name: str) -> str:
@@ -777,7 +1250,7 @@ def get_merge_module_name(interface_name: str) -> str:
     return interface_name + "Merge"
 
 
-def validate_ipv4(ip: Optional[str]) -> bool:
+def validate_ipv4(ip: str | None) -> bool:
     """Validate the given IP address.
 
     Args:
@@ -801,7 +1274,7 @@ def send_ping(neighbor_ip):
     logger.info("Sent ping to %s", neighbor_ip)
 
 
-def fetch_mac(ndb: NDB, target_ip: Optional[str]) -> Optional[str]:
+def fetch_mac(ndb: NDB, target_ip: str | None) -> str | None:
     """Fetches the MAC address of the target IP from the ARP table using NDB.
 
     Args:
@@ -834,10 +1307,10 @@ def mac_to_int(mac: str) -> int:
 
 def mac_to_hex(mac: str) -> str:
     """Converts a MAC address to a hexadecimal string."""
-    return "{:012X}".format(mac_to_int(mac))
+    return f"{mac_to_int(mac):012X}"
 
 
-def parse_args() -> Tuple[List[str], str, str]:
+def parse_args() -> tuple[list[str], str, str]:
     parser = argparse.ArgumentParser(description="Basic IPv4 Routing Controller")
     parser.add_argument("-i", type=str, nargs="+", help="interface(s) to control")
     parser.add_argument("--ip", type=str, default="localhost", help="BESSD address")
@@ -872,9 +1345,7 @@ if __name__ == "__main__":
         ipr=ipr,
         interfaces=interface_arg,
     )
-    route_controller.bootstrap_routes()
-    route_controller.register_handlers()
-    route_controller.start_pinging_missing_entries()
+    route_controller.start()
     register_signal_handlers(controller=route_controller)
     logger.info("Sleep until a signal is received")
     signal.pause()

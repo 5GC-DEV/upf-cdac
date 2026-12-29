@@ -1,19 +1,19 @@
-// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Intel Corporation
 // Copyright 2022-present Open Networking Foundation
+// SPDX-License-Identifier: Apache-2.0
 
 package pfcpiface
 
 import (
-	"github.com/omec-project/upf-epc/internal/p4constants"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-
+	"encoding/json"
 	"net"
+	"os"
+	"strings"
 	"time"
 
-	"encoding/json"
-	"os"
-	"regexp"
+	"github.com/omec-project/upf-epc/logger"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 const (
@@ -22,6 +22,11 @@ const (
 	respTimeoutDefault   = 2 * time.Second
 	hbIntervalDefault    = 5 * time.Second
 	readTimeoutDefault   = 15 * time.Second
+
+	urrPollIntervalDefault = 5 * time.Second
+	// urrPollIntervalMin leaves a read of the counters, which must end before the next
+	// poll, the time it needs.
+	urrPollIntervalMin = time.Second
 )
 
 // Conf : Json conf struct.
@@ -30,10 +35,11 @@ type Conf struct {
 	AccessIface              IfaceType        `json:"access"`
 	CoreIface                IfaceType        `json:"core"`
 	CPIface                  CPIfaceInfo      `json:"cpiface"`
-	P4rtcIface               P4rtcInfo        `json:"p4rtciface"`
-	EnableP4rt               bool             `json:"enable_p4rt"`
 	EnableGtpuPathMonitoring bool             `json:"enable_gtpu_path_monitoring"`
 	EnableFlowMeasure        bool             `json:"measure_flow"`
+	EnableUsageReporting     bool             `json:"enable_usage_reporting"`
+	GtpPsc                   bool             `json:"gtppsc"`
+	URRPollInterval          string           `json:"urr_poll_interval"`
 	SimInfo                  SimModeInfo      `json:"sim"`
 	ConnTimeout              uint32           `json:"conn_timeout"` // TODO(max): unused, remove
 	ReadTimeout              uint32           `json:"read_timeout"` // TODO(max): convert to duration string
@@ -86,18 +92,27 @@ type SimModeInfo struct {
 
 // CPIfaceInfo : CPIface interface settings.
 type CPIfaceInfo struct {
-	Peers           []string  `json:"peers"`
-	UseFQDN         bool      `json:"use_fqdn"`
-	NodeID          string    `json:"hostname"`
-	HTTPPort        string    `json:"http_port"`
-	DnnList         []DNNInfo `json:"dnn_list"`
-	EnableUeIPAlloc bool      `json:"enable_ue_ip_alloc"`
-	UEIPPool        string    `json:"ue_ip_pool"`
+	Peers           []string `json:"peers"`
+	UseFQDN         bool     `json:"use_fqdn"`
+	NodeID          string   `json:"hostname"`
+	HTTPPort        string   `json:"http_port"`
+	Dnn             string   `json:"dnn"`
+	EnableUeIPAlloc bool     `json:"enable_ue_ip_alloc"`
+	// UEIPPools holds the pools UE addresses are allocated from, one per DNN, selected
+	// by the Network Instance of the PDI.
+	UEIPPools []UEIPPoolInfo `json:"ue_ip_pools"`
+	// UEIPPool is the former single-pool key; it is deprecated and migrated into UEIPPools
+	// on load.
+	UEIPPool string `json:"ue_ip_pool"`
+	// ueIPPoolLegacy records that UEIPPools came from the legacy ue_ip_pool, whose single
+	// pool served every Network Instance and keeps doing so.
+	ueIPPoolLegacy bool
 }
 
-type DNNInfo struct {
-	DNN      string `json:"dnn"`
-	UEIPPool string `json:"ue_ip_pool"`
+// UEIPPoolInfo : UE IP pool dedicated to one DNN.
+type UEIPPoolInfo struct {
+	Dnn  string `json:"dnn"`
+	Pool string `json:"pool"`
 }
 
 // IfaceType : Gateway interface struct.
@@ -105,55 +120,96 @@ type IfaceType struct {
 	IfName string `json:"ifname"`
 }
 
-// P4rtcInfo : P4 runtime interface settings.
-type P4rtcInfo struct {
-	SliceID             uint8           `json:"slice_id"`
-	AccessIP            string          `json:"access_ip"`
-	P4rtcServer         string          `json:"p4rtc_server"`
-	P4rtcPort           string          `json:"p4rtc_port"`
-	QFIToTC             map[uint8]uint8 `json:"qfi_tc_mapping"`
-	DefaultTC           uint8           `json:"default_tc"`
-	ClearStateOnRestart bool            `json:"clear_state_on_restart"`
-}
-
 // validateConf checks that the given config reaches a baseline of correctness.
 func validateConf(conf Conf) error {
-	if conf.EnableP4rt {
-		_, _, err := net.ParseCIDR(conf.P4rtcIface.AccessIP)
-		if err != nil {
-			return ErrInvalidArgumentWithReason("conf.P4rtcIface.AccessIP", conf.P4rtcIface.AccessIP, err.Error())
-		}
-
-		for _, dnn := range conf.CPIface.DnnList {
-			_, _, err := net.ParseCIDR(dnn.UEIPPool)
-			if err != nil {
-				return ErrInvalidArgumentWithReason("conf.CPIface.DnnList.UEIPPool", dnn.UEIPPool, err.Error())
-			}
-		}
-
-		if conf.Mode != "" {
-			return ErrInvalidArgumentWithReason("conf.Mode", conf.Mode, "mode must not be set for UP4")
-		}
-	} else {
-		// Mode is only relevant in a BESS deployment.
-		validModes := map[string]struct{}{
-			"af_xdp":    {},
-			"af_packet": {},
-			"cndp":      {},
-			"dpdk":      {},
-			"sim":       {},
-		}
-		if _, ok := validModes[conf.Mode]; !ok {
-			return ErrInvalidArgumentWithReason("conf.Mode", conf.Mode, "invalid mode")
-		}
+	// Mode is only relevant in a BESS deployment.
+	validModes := map[string]struct{}{
+		"af_xdp":    {},
+		"af_packet": {},
+		"dpdk":      {},
+		"sim":       {},
+	}
+	if _, ok := validModes[conf.Mode]; !ok {
+		return ErrInvalidArgumentWithReason("conf.Mode", conf.Mode, "invalid mode")
 	}
 
+	if err := validateUEIPPoolAndPeers(conf); err != nil {
+		return err
+	}
+	if err := validateTimeouts(conf); err != nil {
+		return err
+	}
+
+	return validateUsageReporting(conf)
+}
+
+// validateUsageReporting checks the settings of URR usage reporting, which measures
+// usage with the flow-measure modules and so needs them enabled.
+func validateUsageReporting(conf Conf) error {
+	if !conf.EnableUsageReporting {
+		return nil
+	}
+
+	if !conf.EnableFlowMeasure {
+		return ErrInvalidArgumentWithReason("conf.EnableUsageReporting", conf.EnableUsageReporting,
+			"usage reporting needs measure_flow")
+	}
+
+	if conf.URRPollInterval == "" {
+		return nil
+	}
+
+	d, err := time.ParseDuration(conf.URRPollInterval)
+	if err != nil {
+		return ErrInvalidArgumentWithReason("conf.URRPollInterval", conf.URRPollInterval, "invalid duration")
+	}
+
+	if d < urrPollIntervalMin {
+		return ErrInvalidArgumentWithReason("conf.URRPollInterval", conf.URRPollInterval,
+			"shorter than "+urrPollIntervalMin.String())
+	}
+
+	return nil
+}
+
+// legacyUEIPPoolDnn is the DNN given to a legacy ue_ip_pool when cpiface.dnn is not set.
+const legacyUEIPPoolDnn = "internet"
+
+// migrateLegacyUEIPPool turns the deprecated single ue_ip_pool into a ue_ip_pools entry for
+// cpiface.dnn (or "internet" when unset), so existing configurations keep working. The
+// pool still serves every Network Instance, as it did before pools were per DNN. It is
+// idempotent: a migrated configuration has no ue_ip_pool left.
+func migrateLegacyUEIPPool(conf *Conf) error {
+	if conf.CPIface.UEIPPool == "" {
+		return nil
+	}
+
+	if len(conf.CPIface.UEIPPools) > 0 {
+		return ErrInvalidArgumentWithReason("conf.UEIPPool", conf.CPIface.UEIPPool,
+			"ue_ip_pool is deprecated and cannot be combined with ue_ip_pools")
+	}
+
+	dnn := conf.CPIface.Dnn
+	if dnn == "" {
+		dnn = legacyUEIPPoolDnn
+	}
+
+	logger.InitLog.Warnf("ue_ip_pool is deprecated, use ue_ip_pools: [{\"dnn\": ..., \"pool\": ...}]; "+
+		"using it as the pool of dnn %q and of every other Network Instance", dnn)
+
+	conf.CPIface.UEIPPools = []UEIPPoolInfo{{Dnn: dnn, Pool: conf.CPIface.UEIPPool}}
+	conf.CPIface.UEIPPool = ""
+	conf.CPIface.ueIPPoolLegacy = true
+
+	return nil
+}
+
+func validateUEIPPoolAndPeers(conf Conf) error {
 	if conf.CPIface.EnableUeIPAlloc {
-		for _, dnn := range conf.CPIface.DnnList {
-			_, _, err := net.ParseCIDR(dnn.UEIPPool)
-			if err != nil {
-				return ErrInvalidArgumentWithReason("conf.CPIface.DnnList.UEIPPool", dnn.UEIPPool, err.Error())
-			}
+		// Checked without building the pools, which hold one entry per address and are
+		// built once, by NewUPF.
+		if err := validateIPPools(conf.CPIface.UEIPPools); err != nil {
+			return err
 		}
 	}
 
@@ -163,7 +219,10 @@ func validateConf(conf Conf) error {
 			return ErrInvalidArgumentWithReason("conf.CPIface.Peers", peer, "invalid IP")
 		}
 	}
+	return nil
+}
 
+func validateTimeouts(conf Conf) error {
 	if _, err := time.ParseDuration(conf.RespTimeout); err != nil {
 		return ErrInvalidArgumentWithReason("conf.RespTimeout", conf.RespTimeout, "invalid duration")
 	}
@@ -181,14 +240,74 @@ func validateConf(conf Conf) error {
 			return err
 		}
 	}
-
 	return nil
 }
 
-// Remove comments from JSONC file
+// removeComments strips // line comments and /* */ block comments from a JSONC
+// document, leaving comment markers that appear inside string literals alone.
+//
+// That last part is the whole point: a regex sweep for `//.*$` also matches a "//"
+// inside a string value -- the scheme of a URL, or a path with a doubled separator --
+// and drops the rest of the line. The bess-upf chart renders this file on one line
+// (toJson), so the rest of the file goes with it, and the parse fails as "unexpected
+// end of JSON input" with nothing to say which value was to blame.
+//
+// An unterminated block comment is left in place for the parser to report, rather
+// than swallowing the rest of the document.
 func removeComments(jsonc string) string {
-	commentRegex := regexp.MustCompile(`(?m)//.*$|/\*.*?\*/`)
-	return commentRegex.ReplaceAllString(jsonc, "")
+	var b strings.Builder
+
+	b.Grow(len(jsonc))
+
+	inString, escaped := false, false
+
+	for i := 0; i < len(jsonc); i++ {
+		c := jsonc[i]
+
+		if inString {
+			b.WriteByte(c)
+
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+
+			continue
+		}
+
+		switch {
+		case c == '"':
+			inString = true
+
+			b.WriteByte(c)
+		case c == '/' && i+1 < len(jsonc) && jsonc[i+1] == '/':
+			// Line comment: drop it up to the newline, which stays, as it did with the regex.
+			for i < len(jsonc) && jsonc[i] != '\n' {
+				i++
+			}
+
+			if i < len(jsonc) {
+				b.WriteByte('\n')
+			}
+		case c == '/' && i+1 < len(jsonc) && jsonc[i+1] == '*':
+			end := strings.Index(jsonc[i+2:], "*/")
+			if end < 0 {
+				b.WriteString(jsonc[i:])
+
+				return b.String()
+			}
+
+			i += 2 + end + 1 // the loop's own i++ steps past the closing '/'
+		default:
+			b.WriteByte(c)
+		}
+	}
+
+	return b.String()
 }
 
 // LoadConfigFile : parse jsonc file and populate corresponding struct
@@ -203,7 +322,6 @@ func LoadConfigFile(filepath string) (Conf, error) {
 
 	var conf Conf
 	conf.LogLevel = zap.InfoLevel
-	conf.P4rtcIface.DefaultTC = uint8(p4constants.EnumTrafficClassElastic)
 
 	err = json.Unmarshal([]byte(jsonData), &conf)
 	if err != nil {
@@ -227,6 +345,10 @@ func LoadConfigFile(filepath string) (Conf, error) {
 		if conf.HeartBeatInterval == "" {
 			conf.HeartBeatInterval = hbIntervalDefault.String()
 		}
+	}
+
+	if err = migrateLegacyUEIPPool(&conf); err != nil {
+		return Conf{}, err
 	}
 
 	// Perform basic validation.

@@ -9,21 +9,6 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 )
 
-// Release allocated IPs.
-func releaseAllocatedIPs(ippool *IPPool, session *PFCPSession) error {
-	logger.PfcpLog.Infoln("release allocated IP")
-
-	// Check if we allocated an UE IP for this session and delete it.
-	for _, pdr := range session.pdrs {
-		if (pdr.allocIPFlag) && (pdr.srcIface == core) {
-			ueIP := int2ip(pdr.ueAddress)
-			logger.PfcpLog.Debugf("Releasing IP %s of session %d", ueIP.String(), session.localSEID)
-			return ippool.DeallocIP(session.localSEID)
-		}
-	}
-	return nil
-}
-
 func addPdrInfo(msg *message.SessionEstablishmentResponse, pdrs []pdr) {
 	logger.PfcpLog.Infoln("add PDRs with UPF alloc IPs to Establishment response")
 	logger.PfcpLog.Infoln("PDRs:", pdrs)
@@ -37,7 +22,7 @@ func addPdrInfo(msg *message.SessionEstablishmentResponse, pdrs []pdr) {
 					ie.NewFTEID(0x01, pdr.tunnelTEID, int2ip(pdr.tunnelIP4Dst), nil, 0),
 				))
 		}
-		if (pdr.allocIPFlag) && (pdr.srcIface == core) {
+		if pdr.allocIPFlag && (pdr.srcIface == core) {
 			logger.PfcpLog.Debugln("pdrID:", pdr.pdrID)
 			var flags uint8 = 0x02
 			ueIP := int2ip(pdr.ueAddress)
@@ -60,7 +45,12 @@ func (s *PFCPSession) CreatePDR(p pdr) {
 func (s *PFCPSession) UpdatePDR(p pdr) error {
 	for idx, v := range s.pdrs {
 		if v.pdrID == p.pdrID {
+			if !p.hasURRIDs {
+				p.urrIDList = v.urrIDList
+			}
+
 			s.pdrs[idx] = p
+
 			return nil
 		}
 	}

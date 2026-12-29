@@ -13,10 +13,9 @@ import (
 	"time"
 
 	reuse "github.com/libp2p/go-reuseport"
-	"github.com/wmnsk/go-pfcp/ie"
-
 	"github.com/omec-project/upf-epc/logger"
 	"github.com/omec-project/upf-epc/pfcpiface/metrics"
+	"github.com/wmnsk/go-pfcp/ie"
 )
 
 const (
@@ -56,10 +55,9 @@ type PFCPConn struct {
 
 	store SessionsStore
 
-	nodeID nodeID
-	upf    *upf
-	// channel to signal PFCPNode on exit
-	done     chan<- string
+	nodeID   nodeID
+	upf      *upf
+	node     *PFCPNode // Reference to parent node for WaitGroup management
 	shutdown chan struct{}
 
 	metrics.InstrumentPFCP
@@ -70,9 +68,28 @@ type PFCPConn struct {
 	pendingReqs     sync.Map
 	heartbeatMissed int32 // 0 = healthy, 1 = at least one heartbeat missed; use atomic access
 
+	shutdownOnce sync.Once
+	isShutdown   atomic.Bool
+
+	// sessionsMu orders the session handlers against teardown's snapshot of the store.
+	// Every session handler holds it for its whole run and refuses the message if the
+	// association is shutting down; executeShutdown holds it only to take the snapshot.
+	// So each handler runs entirely before the snapshot -- its datapath write and its
+	// store write both done, for teardown to reclaim -- or entirely after it, as a
+	// refusal that changes nothing.
+	sessionsMu sync.Mutex
+
+	// deletions answers a retransmitted Session Deletion Request. Under sessionsMu; it
+	// lasts as long as the connection, across re-associations.
+	deletions deletionResponses
 }
 
 func (pConn *PFCPConn) startHeartBeatMonitor() {
+	// Check if already shutdown
+	if pConn.IsShutdown() {
+		return
+	}
+
 	// Stop HeartBeat routine if already running
 	if pConn.hbCtxCancel != nil {
 		pConn.hbCtxCancel()
@@ -91,11 +108,21 @@ func (pConn *PFCPConn) startHeartBeatMonitor() {
 		case <-hbCtx.Done():
 			logger.PfcpLog.Infoln("cancel HeartBeat Timer", pConn.RemoteAddr().String())
 			heartBeatExpiryTimer.Stop()
-
 			return
 		case <-pConn.hbReset:
+			// Check if shutdown before resetting timer
+			if pConn.IsShutdown() {
+				heartBeatExpiryTimer.Stop()
+				return
+			}
 			heartBeatExpiryTimer.Reset(pConn.upf.hbInterval)
 		case <-heartBeatExpiryTimer.C:
+			// Check if shutdown before sending heartbeat
+			if pConn.IsShutdown() {
+				heartBeatExpiryTimer.Stop()
+				return
+			}
+
 			logger.PfcpLog.Debugln("HeartBeat Interval Timer Expired", pConn.RemoteAddr().String())
 
 			r := pConn.getHeartBeatRequest()
@@ -125,7 +152,7 @@ func (node *PFCPNode) NewPFCPConn(lAddr, rAddr string, buf []byte) *PFCPConn {
 
 	rng := rand.New(rand.NewSource(time.Now().UnixNano())) // #nosec G404
 
-	var p = &PFCPConn{
+	p := &PFCPConn{
 		ctx:            node.ctx,
 		Conn:           conn,
 		ts:             ts,
@@ -133,7 +160,7 @@ func (node *PFCPNode) NewPFCPConn(lAddr, rAddr string, buf []byte) *PFCPConn {
 		maxRetries:     100,
 		store:          NewInMemoryStore(),
 		upf:            node.upf,
-		done:           node.pConnDone,
+		node:           node,
 		shutdown:       make(chan struct{}),
 		InstrumentPFCP: node.metrics,
 		hbReset:        make(chan struct{}, 100),
@@ -147,10 +174,24 @@ func (node *PFCPNode) NewPFCPConn(lAddr, rAddr string, buf []byte) *PFCPConn {
 		p.HandlePFCPMsg(buf)
 	}
 
+	// Register this connection with the WaitGroup
+	node.connWg.Add(1)
+
 	// Update map of connections
 	node.pConns.Store(rAddr, p)
 
-	go p.Serve()
+	// Start the connection with proper cleanup
+	go func() {
+		defer func() {
+			// Signal completion to WaitGroup
+			node.connWg.Done()
+			// Remove from map when done
+			node.pConns.Delete(rAddr)
+			logger.PfcpLog.Infoln("removed connection to", rAddr)
+		}()
+
+		p.Serve()
+	}()
 
 	return p
 }
@@ -189,6 +230,11 @@ func (pConn *PFCPConn) Serve() {
 		missedHeartbeats := 0
 
 		for {
+			// Check if shutdown before attempting to read
+			if pConn.IsShutdown() {
+				return
+			}
+
 			err := pConn.SetReadDeadline(time.Now().Add(pConn.upf.readTimeout))
 			if err != nil {
 				logger.PfcpLog.Errorf("failed to set read timeout: %v", err)
@@ -210,7 +256,6 @@ func (pConn *PFCPConn) Serve() {
 					logger.PfcpLog.Infof("read timeout for connection %v<->%v after %d attempts, is the SMF still alive?",
 						pConn.LocalAddr(), pConn.RemoteAddr(), missedHeartbeats)
 					connTimeout <- struct{}{}
-
 					return
 				}
 
@@ -229,13 +274,21 @@ func (pConn *PFCPConn) Serve() {
 			missedHeartbeats = 0
 			atomic.StoreInt32(&pConn.heartbeatMissed, 0)
 
+			// Check again before processing the message
+			if pConn.IsShutdown() {
+				return
+			}
+
 			buf := append([]byte{}, recvBuf[:n]...)
 			pConn.HandlePFCPMsg(buf)
 		}
 	}(connTimeout)
 
 	// TODO: Sender goroutine
+	pConn.waitForShutdown(connTimeout)
+}
 
+func (pConn *PFCPConn) waitForShutdown(connTimeout chan struct{}) {
 	for {
 		select {
 		case <-connTimeout:
@@ -259,6 +312,15 @@ func (pConn *PFCPConn) IsHeartbeatMissed() bool {
 
 // Shutdown stops connection backing PFCPConn.
 func (pConn *PFCPConn) Shutdown() {
+	pConn.shutdownOnce.Do(func() {
+		pConn.executeShutdown()
+	})
+}
+
+func (pConn *PFCPConn) executeShutdown() {
+	// Mark as shutdown atomically
+	pConn.isShutdown.Store(true)
+
 	close(pConn.shutdown)
 
 	if pConn.hbCtxCancel != nil {
@@ -266,14 +328,38 @@ func (pConn *PFCPConn) Shutdown() {
 		pConn.hbCtxCancel = nil
 	}
 
-	// Cleanup all sessions in this conn
-	for _, sess := range pConn.store.GetAllSessions() {
-		pConn.upf.SendMsgToUPF(upfMsgTypeDel, sess.PacketForwardingRules, PacketForwardingRules{})
+	// Cleanup all sessions in this conn. isShutdown is already set, so once the lock is
+	// held no session handler is running and none will change the store again.
+	pConn.sessionsMu.Lock()
+	sessions := pConn.store.GetAllSessions()
+	pConn.sessionsMu.Unlock()
+
+	var unfinished []PFCPSession
+
+	for _, sess := range sessions {
+		// A removal that ran out of time may have left rules matching the session's
+		// address, and once the session is forgotten nothing names them. So the address
+		// is released only once a removal of its rules has finished; the sessions whose
+		// removal did not are retried together below.
+		if _, finished := pConn.upf.SendMsgToUPFWithCompletion(
+			upfMsgTypeDel, sess.rulesToRemove(), PacketForwardingRules{},
+		); !finished {
+			unfinished = append(unfinished, sess)
+			continue
+		}
+
+		// The pool is built in NewUPF and belongs to the upf, which every connection
+		// shares, so an address not returned here is lost for the life of the process:
+		// the session is about to be forgotten and its local SEID will never be
+		// presented again. RemoveSession only drops the metrics and the store entry.
+		pConn.upf.ippool.Release(sess.localSEID)
+
 		pConn.RemoveSession(sess)
 	}
 
+	pConn.retryUnfinishedRemovals(unfinished)
+
 	rAddr := pConn.RemoteAddr().String()
-	pConn.done <- rAddr
 
 	err := pConn.Close()
 	if err != nil {
@@ -284,10 +370,73 @@ func (pConn *PFCPConn) Shutdown() {
 	logger.PfcpLog.Infoln("shutdown complete for", rAddr)
 }
 
+// retryUnfinishedRemovals makes one more attempt at removing the rules of the sessions
+// whose removal ran out of time at teardown. Each session is retried in a batch of its
+// own and all of them at once, so the retry adds one batch's timeout to the teardown
+// rather than one per session, and a session whose rules drained is not held back by
+// another's that did not. A rule the late removal already took out is answered ENOENT,
+// which counts as done, so a removal that merely landed late finishes here.
+//
+// The addresses of sessions whose rules are still not known to be gone stay held:
+// releasing them would let the pool give another UE, on any association, an address a
+// surviving rule still matches, and nothing is left that could remove that rule. They
+// are lost until the process restarts, which clears the datapath.
+//
+// A removal the datapath refused is released, here as on the first pass. What refuses
+// one today is a rule that could not be translated or marshalled, or an EINVAL about
+// its shape that the rule's own add would have met first -- so it was never programmed,
+// and holding its address would lose it for nothing.
+func (pConn *PFCPConn) retryUnfinishedRemovals(sessions []PFCPSession) {
+	finished := make([]bool, len(sessions))
+
+	var wg sync.WaitGroup
+
+	for i, s := range sessions {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			_, finished[i] = pConn.upf.SendMsgToUPFWithCompletion(
+				upfMsgTypeDel, s.rulesToRemove(), PacketForwardingRules{})
+		}()
+	}
+
+	wg.Wait()
+
+	held := 0
+
+	for i, s := range sessions {
+		if finished[i] {
+			pConn.upf.ippool.Release(s.localSEID)
+		} else {
+			held++
+		}
+
+		pConn.RemoveSession(s)
+	}
+
+	if held > 0 {
+		logger.PfcpLog.Warnln("the removal of", held, "session(s) did not finish at "+
+			"teardown, twice; holding their UE addresses until the process restarts")
+	}
+}
+
+// IsShutdown returns true if the connection has been shutdown
+func (pConn *PFCPConn) IsShutdown() bool {
+	return pConn.isShutdown.Load()
+}
+
+// maxSeqNum is the largest PFCP sequence number: the header carries it in 3 octets
+// (TS 29.244 clauses 7.2.2.2 and 7.2.2.3).
+const maxSeqNum = 1<<24 - 1
+
+// getSeqNum returns the sequence number of the next request. It wraps within 24 bits, so
+// that a request is awaited under the number its response comes back with.
 func (pConn *PFCPConn) getSeqNum() uint32 {
 	pConn.seqNum.mux.Lock()
 	defer pConn.seqNum.mux.Unlock()
-	pConn.seqNum.seq++
+	pConn.seqNum.seq = (pConn.seqNum.seq + 1) & maxSeqNum
 
 	return pConn.seqNum.seq
 }
